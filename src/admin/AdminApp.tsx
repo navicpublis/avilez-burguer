@@ -15,6 +15,7 @@ import { ReportsPage } from "./pages/ReportsPage";
 import { NotesPage } from "./pages/NotesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { PricingPage } from "./pages/PricingPage";
+import { MotoboysPage } from "./pages/MotoboysPage";
 import { initStockAutoConsume } from "@/services/stock-store";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import { isActiveAdmin, signOutAdmin, onAuthChange } from "@/lib/auth";
@@ -156,6 +157,7 @@ export function AdminApp() {
         {active === "relatorios" && <ReportsPage />}
         {active === "anotacoes" && <NotesPage />}
         {active === "precificacao" && <PricingPage />}
+        {active === "motoboys" && <MotoboysPage />}
         {active === "configuracoes" && <SettingsPage />}
       </div>
 

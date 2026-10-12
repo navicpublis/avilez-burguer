@@ -16,6 +16,7 @@ import { isSupabaseConfigured } from "@/lib/supabase";
 import { ALL_STATUSES, STATUS_META } from "@/services/order-status";
 import { StatusBadge } from "@/components/order/StatusBadge";
 import { OrderTimeline } from "@/components/order/OrderTimeline";
+import { OrderMotoboy } from "@/admin/components/OrderMotoboy";
 
 /** Botões de mudança rápida de status (um clique, sem sair da tela). */
 function StatusButtons({ order }: { order: ManagedOrder }) {
@@ -280,6 +281,9 @@ export function OrderDetail({
               Pagamento: <span className="text-foreground">{order.payment}{order.payment === "Dinheiro" && order.changeFor ? ` (troco p/ ${order.changeFor})` : ""}</span>
             </div>
           </div>
+
+          {/* motoboy (vínculo da entrega + envio p/ WhatsApp do motoboy) */}
+          <OrderMotoboy order={order} />
 
           {/* timeline */}
           <div className="mt-6">

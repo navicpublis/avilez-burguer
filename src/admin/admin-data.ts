@@ -1,4 +1,4 @@
-import { LayoutGrid, Receipt, Beef, Tags, Package, Users, Star, Ticket, BarChart3, Settings, StickyNote, type LucideIcon, Calculator } from "lucide-react";
+import { LayoutGrid, Receipt, Beef, Tags, Package, Users, Star, Ticket, BarChart3, Settings, StickyNote, type LucideIcon, Calculator, Bike } from "lucide-react";
 
 /** Item de navegação da sidebar. */
 export interface NavItem {
@@ -16,6 +16,7 @@ export const NAV: NavItem[] = [
   { key: "clientes", label: "Clientes", icon: Users },
   { key: "avaliacoes", label: "Avaliações", icon: Star },
   { key: "cupons", label: "Cupons", icon: Ticket },
+  { key: "motoboys", label: "Motoboys", icon: Bike },
   { key: "relatorios", label: "Relatórios", icon: BarChart3 },
   { key: "precificacao", label: "Precificação", icon: Calculator },
   { key: "anotacoes", label: "Anotações", icon: StickyNote },
