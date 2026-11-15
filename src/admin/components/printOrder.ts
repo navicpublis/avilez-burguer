@@ -1,5 +1,6 @@
 import { formatCurrency } from "@/utils/format";
 import type { ManagedOrder } from "@/services/orders-store";
+import { normalizeItem } from "@/services/order-items";
 
 /**
  * printOrder — imprime um comprovante do pedido usando SOMENTE a impressão do
@@ -35,28 +36,43 @@ export function printOrder(order: ManagedOrder): void {
   const esc = (s: string) =>
     String(s ?? "").replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch] as string));
 
+  // Mesmo detalhamento do Admin/WhatsApp (order-items.ts). Cada unidade
+  // personalizada sai em bloco próprio: base, adicionais (qtd × preço),
+  // subtotal dos adicionais, observação e total individual. Nada é cortado:
+  // textos longos quebram linha (word-break) em vez de serem escondidos.
   const itensHtml = order.items
     .map((it) => {
-      const obs = it.obs?.trim() ? `<div class="obs">Obs.: ${esc(it.obs.trim())}</div>` : "";
-      // adicionais reais do item (inclui "Combo (...)") com o valor adicional.
-      // Se não houver preço detalhado, mostra só o nome. Sem combo, nada aparece.
-      const detailed = it.addonsDetailed && it.addonsDetailed.length ? it.addonsDetailed : null;
-      const addons = detailed
-        ? detailed.map((a) =>
-            `<div class="add"><span>+ ${esc(a.name)}</span>${a.price ? `<span class="addv">+ ${formatCurrency(a.price)}</span>` : ""}</div>`
-          ).join("")
-        : it.addons.map((a) => `<div class="add"><span>+ ${esc(a)}</span></div>`).join("");
+      const v = normalizeItem(it);
+      const title = `${esc(v.name)}${v.unitLabel ? ` <span class="unit">(${esc(v.unitLabel)})</span>` : ""}`;
+      const rows: string[] = [];
+      if (v.addons.length) {
+        if (v.basePrice != null) rows.push(`<div class="sub"><span>Base</span><span>${formatCurrency(v.basePrice)}</span></div>`);
+        v.addons.forEach((a) => {
+          const price = a.total != null && a.total > 0
+            ? `${formatCurrency(a.total)}`
+            : "";
+          const each = a.qty > 1 && a.unitPrice ? ` <span class="each">(${formatCurrency(a.unitPrice)} cada)</span>` : "";
+          rows.push(`<div class="add"><span>+ ${a.qty}x ${esc(a.name)}${each}</span><span class="addv">${price}</span></div>`);
+        });
+        if (v.addonsTotal != null && v.addonsTotal > 0) {
+          rows.push(`<div class="sub"><span>Subtotal adicionais</span><span>${formatCurrency(v.addonsTotal)}</span></div>`);
+        }
+      } else if (v.unitLabel) {
+        rows.push(`<div class="sub"><span>Sem adicionais</span><span></span></div>`);
+      }
+      if (v.obs) rows.push(`<div class="obs">Obs.: ${esc(v.obs)}</div>`);
+      if (v.qty > 1) rows.push(`<div class="sub"><span>Unitário</span><span>${formatCurrency(v.unitPrice)}</span></div>`);
       return `<tr>
-        <td class="q">${it.qty}x</td>
-        <td>${esc(it.name)}${obs}${addons}</td>
-        <td class="v">${formatCurrency(it.lineTotal)}</td>
+        <td class="q">${v.qty}x</td>
+        <td><div class="pn">${title}</div>${rows.join("")}</td>
+        <td class="v">${formatCurrency(v.lineTotal)}</td>
       </tr>`;
     })
     .join("");
 
   const totaisHtml = [
     `<tr><td>Subtotal</td><td class="v">${formatCurrency(order.subtotal)}</td></tr>`,
-    isPickup ? "" : `<tr><td>Entrega</td><td class="v">${formatCurrency(order.fee)}</td></tr>`,
+    isPickup ? "" : `<tr><td>Taxa de entrega</td><td class="v">${order.fee > 0 ? formatCurrency(order.fee) : "Grátis"}</td></tr>`,
     order.discount > 0 ? `<tr><td>Desconto${order.coupon ? ` (${esc(order.coupon)})` : ""}</td><td class="v">- ${formatCurrency(order.discount)}</td></tr>` : "",
     `<tr class="tot"><td>TOTAL</td><td class="v">${formatCurrency(order.total)}</td></tr>`,
   ].join("");
@@ -65,10 +81,12 @@ export function printOrder(order: ManagedOrder): void {
 <html lang="pt-BR"><head><meta charset="utf-8">
 <title>Pedido ${esc(order.id)}</title>
 <style>
-  @page { margin: 8mm; }
+  /* bobina 80mm: área útil ~72mm. Margem pequena + largura máxima de 72mm
+     evitam que a coluna de valores/adicionais seja cortada na térmica. */
+  @page { margin: 2mm; }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
-  body { font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; color: #111; font-size: 13px; width: 80mm; margin: 0 auto; padding: 4mm; }
+  body { font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; color: #111; font-size: 13px; width: 100%; max-width: 72mm; margin: 0 auto; padding: 1mm; }
   .brand { text-align: center; margin-bottom: 8px; }
   .brand .n { font-size: 18px; font-weight: 800; letter-spacing: .5px; }
   .brand .s { font-size: 11px; color: #555; }
@@ -77,11 +95,17 @@ export function printOrder(order: ManagedOrder): void {
   .lbl { color: #555; }
   table { width: 100%; border-collapse: collapse; }
   td { vertical-align: top; padding: 3px 0; }
-  td.q { width: 34px; font-weight: 700; }
+  td.q { width: 26px; font-weight: 700; }
+  td.v { padding-left: 4px; }
   td.v { text-align: right; white-space: nowrap; }
-  .add { color: #444; font-size: 12px; margin-top: 2px; display: flex; justify-content: space-between; gap: 8px; }
+  td { word-break: break-word; overflow-wrap: anywhere; }
+  .pn { font-weight: 700; }
+  .unit { font-weight: 700; font-size: 11px; }
+  .add, .sub { color: #222; font-size: 12px; margin-top: 1px; display: flex; justify-content: space-between; gap: 6px; }
+  .sub { color: #555; }
+  .each { color: #555; font-size: 11px; }
   .addv { white-space: nowrap; }
-  .obs { color: #444; font-size: 12px; font-style: italic; margin-top: 2px; }
+  .obs { color: #111; font-size: 12px; font-weight: 700; margin-top: 2px; }
   .items td { border-bottom: 1px dashed #ddd; }
   .totals { margin-top: 6px; }
   .totals .tot td { border-top: 2px solid #111; font-weight: 800; font-size: 15px; padding-top: 6px; }

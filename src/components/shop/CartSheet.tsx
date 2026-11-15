@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { ShoppingCart } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Pencil, Plus, ShoppingCart, Trash2 } from "lucide-react";
 
 import {
   Sheet,
@@ -12,7 +12,9 @@ import {
 import { cn } from "@/lib/utils";
 import { useSettings } from "@/hooks";
 import { formatCurrency } from "@/utils/format";
-import { findProduct, findAddon } from "@/services/catalog-menu";
+import { findProduct } from "@/services/catalog-menu";
+import { buildOrderItems, isPerUnitProduct, type CartItem } from "@/services/cart-items";
+import { normalizeItem, type OrderItem } from "@/services/order-items";
 import { useShop } from "@/store/shop-context";
 import { QtyStepper } from "./QtyStepper";
 
@@ -29,7 +31,6 @@ export function CartSheet() {
     closeCart,
     setQty,
     remove,
-    unitPrice,
     subtotal,
     fee,
     feeReady,
@@ -39,6 +40,8 @@ export function CartSheet() {
     applyCoupon,
     openCategories,
     openCheckout,
+    openProduct,
+    editItem,
   } = useShop();
   const { storeOpen } = useSettings();
 
@@ -57,6 +60,22 @@ export function CartSheet() {
   }
 
   const empty = cart.length === 0;
+
+  // Mesma estrutura do pedido (order-items): cada linha com base, adicionais
+  // (qtd × preço), observação e total — agrupadas por produto.
+  const groups = useMemo(() => {
+    const details = buildOrderItems(cart);
+    const out: { productId: string; lines: { item: CartItem; detail: OrderItem }[] }[] = [];
+    cart.forEach((item, i) => {
+      let g = out.find((x) => x.productId === item.id);
+      if (!g) {
+        g = { productId: item.id, lines: [] };
+        out.push(g);
+      }
+      g.lines.push({ item, detail: details[i] });
+    });
+    return out;
+  }, [cart]);
 
   return (
     <Sheet open={cartOpen} onOpenChange={(o: boolean) => !o && closeCart()}>
@@ -78,64 +97,64 @@ export function CartSheet() {
             </div>
           ) : (
             <>
-              {cart.map((item, idx) => {
-                const p = findProduct(item.id);
+              {groups.map((g) => {
+                const p = findProduct(g.productId);
                 if (!p) return null;
-                const adds = item.addons
-                  .map((a) => findAddon(a)?.name)
-                  .filter(Boolean)
-                  .join(", ");
+                const perUnit = isPerUnitProduct(g.productId);
+                const units = g.lines.reduce((s, l) => s + l.item.qty, 0);
+                const groupTotal = g.lines.reduce((s, l) => s + l.detail.lineTotal, 0);
                 return (
-                  <div
-                    key={idx}
-                    className="flex animate-fade-up gap-3.5 border-b border-border py-4 last:border-0"
-                  >
-                    <div className="size-14 shrink-0 overflow-hidden rounded-md bg-primary">
-                      {p.image ? (
-                        <img src={p.image} alt="" className="h-full w-full object-cover" />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center bg-neutral-900 font-condensed text-xl text-primary/90">
-                          A.
+                  <div key={g.productId} className="animate-fade-up border-b border-border py-4 last:border-0">
+                    <div className="flex gap-3.5">
+                      <div className="size-14 shrink-0 overflow-hidden rounded-md bg-primary">
+                        {p.image ? (
+                          <img src={p.image} alt="" className="h-full w-full object-cover" />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center bg-neutral-900 font-condensed text-xl text-primary/90">
+                            A.
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex min-w-0 flex-1 items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-display text-[0.95rem] font-bold">
+                            {units}x {p.name}
+                          </div>
+                          <div className="mt-0.5 text-[0.78rem] text-muted-foreground">
+                            Preço base {formatCurrency(p.price)}
+                          </div>
                         </div>
-                      )}
+                        <span className="shrink-0 font-display font-extrabold">{formatCurrency(groupTotal)}</span>
+                      </div>
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="font-display text-[0.95rem] font-bold">{p.name}</div>
-                      {item.combo && (
-                        <div className="mt-0.5 inline-flex items-center gap-1.5 rounded-full bg-primary/15 px-2 py-0.5 text-[0.72rem] font-bold text-primary">
-                          Combo · Batata + Refri lata
-                        </div>
-                      )}
-                      <div className="mt-0.5 text-[0.78rem] text-muted-foreground">
-                        {formatCurrency(unitPrice(item))} cada
-                      </div>
-                      {adds && (
-                        <div className="mt-0.5 text-[0.78rem] text-muted-foreground">+ {adds}</div>
-                      )}
-                      {item.obs && (
-                        <div className="mt-0.5 text-[0.78rem] italic text-muted-foreground">
-                          “{item.obs}”
-                        </div>
-                      )}
-                      <div className="mt-2 flex items-center justify-between gap-2">
-                        <QtyStepper
-                          size="sm"
-                          value={item.qty}
-                          onChange={(q) => setQty(idx, q)}
-                          min={0}
+
+                    <div className="mt-2.5 flex flex-col gap-2">
+                      {g.lines.map(({ item, detail }) => (
+                        <CartLine
+                          key={item.uid}
+                          detail={detail}
+                          perUnit={perUnit}
+                          combo={!!item.combo}
+                          qty={item.qty}
+                          onQty={(q) => setQty(item.uid, q)}
+                          onEdit={() => editItem(item.uid)}
+                          onRemove={() => remove(item.uid)}
                         />
-                        <span className="font-display font-extrabold">
-                          {formatCurrency(unitPrice(item) * item.qty)}
-                        </span>
-                      </div>
+                      ))}
+                    </div>
+
+                    {perUnit && (
                       <button
                         type="button"
-                        onClick={() => remove(idx)}
-                        className="mt-1 text-[0.78rem] text-muted-foreground underline transition-colors hover:text-red-400"
+                        onClick={() => {
+                          closeCart();
+                          openProduct(g.productId);
+                        }}
+                        className="mt-2 inline-flex items-center gap-1 text-[0.8rem] font-bold text-primary hover:underline"
                       >
-                        Remover
+                        <Plus className="size-3.5" /> Adicionar outro personalizado
                       </button>
-                    </div>
+                    )}
                   </div>
                 );
               })}
@@ -229,5 +248,73 @@ export function CartSheet() {
         </SheetFooter>
       </SheetContent>
     </Sheet>
+  );
+}
+
+/** Uma unidade (hambúrguer/combo) ou uma linha (demais produtos) do carrinho. */
+function CartLine({
+  detail,
+  perUnit,
+  combo,
+  qty,
+  onQty,
+  onEdit,
+  onRemove,
+}: {
+  detail: OrderItem;
+  perUnit: boolean;
+  combo: boolean;
+  qty: number;
+  onQty: (q: number) => void;
+  onEdit: () => void;
+  onRemove: () => void;
+}) {
+  const v = normalizeItem(detail);
+  const title = v.unitLabel ?? (perUnit ? "Sua personalização" : `${formatCurrency(v.unitPrice)} cada`);
+  return (
+    <div className="rounded-md border border-border bg-secondary/60 px-3 py-2.5">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-[0.85rem] font-bold">{title}</span>
+        <span className="shrink-0 font-display text-[0.9rem] font-extrabold">
+          {formatCurrency(perUnit ? v.unitPrice : v.lineTotal)}
+        </span>
+      </div>
+      {combo && (
+        <div className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-primary/15 px-2 py-0.5 text-[0.72rem] font-bold text-primary">
+          Combo · Batata + Refri lata
+        </div>
+      )}
+      <ul className="mt-1 space-y-0.5 text-[0.78rem] text-muted-foreground">
+        {v.addons.length === 0 ? (
+          <li>Sem adicionais</li>
+        ) : (
+          v.addons.map((a, i) => (
+            <li key={i} className="flex justify-between gap-2">
+              <span className="min-w-0">
+                {a.qty}x {a.name}
+                {a.qty > 1 && a.unitPrice ? ` (${formatCurrency(a.unitPrice)} cada)` : ""}
+              </span>
+              <span className="shrink-0">{a.total ? formatCurrency(a.total) : ""}</span>
+            </li>
+          ))
+        )}
+        {v.obs && <li className="italic">“{v.obs}”</li>}
+      </ul>
+      <div className="mt-2 flex items-center justify-between gap-2">
+        {!perUnit || qty > 1 ? (
+          <QtyStepper size="sm" value={qty} onChange={onQty} min={0} />
+        ) : (
+          <span />
+        )}
+        <div className="flex items-center gap-3 text-[0.78rem]">
+          <button type="button" onClick={onEdit} className="inline-flex items-center gap-1 font-semibold text-muted-foreground hover:text-foreground">
+            <Pencil className="size-3.5" /> Editar
+          </button>
+          <button type="button" onClick={onRemove} className="inline-flex items-center gap-1 font-semibold text-muted-foreground hover:text-red-400">
+            <Trash2 className="size-3.5" /> Remover
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }

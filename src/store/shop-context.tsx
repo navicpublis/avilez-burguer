@@ -9,63 +9,87 @@ import {
   type ReactNode,
 } from "react";
 
-import { findProduct, findAddon, COMBO_PRICE } from "@/services/catalog-menu";
 import { getNeighborhood } from "@/services/neighborhoods-store";
 import { validateCoupon } from "@/services/coupons-store";
 import type { CustomerData } from "@/services/orders";
+import {
+  cartItemDetail,
+  isPerUnitProduct,
+  newUid,
+  sanitizeAddons,
+  type CartAddonSel,
+  type CartItem,
+} from "@/services/cart-items";
 
-/** Uma linha do carrinho (produto + adicionais + observacao + quantidade). */
-export interface CartItem {
-  id: string;
-  qty: number;
-  addons: string[];
-  obs: string;
-  /** Upsell "Virar combo?": soma COMBO_PRICE e acompanha batata + refri. */
-  combo?: boolean;
-}
+export type { CartItem, CartAddonSel } from "@/services/cart-items";
 
 const STORAGE_KEY = "avilez_cart";
 
+/** Personalização de UMA linha/unidade (o que o ProductSheet produz). */
+export interface ItemCustomization {
+  addons: CartAddonSel[];
+  obs: string;
+  combo?: boolean;
+}
+
 // ---------- reducer ----------
 type CartAction =
-  | { type: "add"; item: CartItem }
-  | { type: "setQty"; index: number; qty: number }
-  | { type: "remove"; index: number }
+  | { type: "add"; items: CartItem[] }
+  | { type: "update"; uid: string; patch: Partial<Omit<CartItem, "uid" | "id">> }
+  | { type: "setQty"; uid: string; qty: number }
+  | { type: "remove"; uid: string }
   | { type: "clear" };
 
-function signature(id: string, addons: string[], obs: string, combo?: boolean) {
-  return id + "|" + [...addons].sort().join(",") + "|" + obs.trim() + "|" + (combo ? "combo" : "");
+function signature(i: Pick<CartItem, "id" | "addons" | "obs" | "combo">) {
+  const adds = [...i.addons].sort((a, b) => a.id.localeCompare(b.id)).map((a) => `${a.id}*${a.qty}`).join(",");
+  return i.id + "|" + adds + "|" + i.obs.trim() + "|" + (i.combo ? "combo" : "");
 }
 
 function cartReducer(state: CartItem[], action: CartAction): CartItem[] {
   switch (action.type) {
     case "add": {
-      const sig = signature(action.item.id, action.item.addons, action.item.obs, action.item.combo);
-      const idx = state.findIndex(
-        (i) => signature(i.id, i.addons, i.obs, i.combo) === sig
-      );
-      if (idx >= 0) {
-        const next = state.slice();
-        next[idx] = { ...next[idx], qty: next[idx].qty + action.item.qty };
-        return next;
+      let next = state.slice();
+      for (const item of action.items) {
+        // Hambúrgueres/combos: cada unidade é uma linha própria (nunca junta).
+        // Demais produtos: junta com a linha idêntica (mesma personalização).
+        if (!isPerUnitProduct(item.id)) {
+          const sig = signature(item);
+          const idx = next.findIndex((i) => signature(i) === sig);
+          if (idx >= 0) {
+            next[idx] = { ...next[idx], qty: next[idx].qty + item.qty };
+            continue;
+          }
+        }
+        next = [...next, item];
       }
-      return [...state, action.item];
+      return next;
+    }
+    case "update": {
+      const idx = state.findIndex((i) => i.uid === action.uid);
+      if (idx < 0) return state;
+      const next = state.slice();
+      next[idx] = {
+        ...next[idx],
+        ...action.patch,
+        addons: action.patch.addons ? sanitizeAddons(action.patch.addons) : next[idx].addons,
+        obs: (action.patch.obs ?? next[idx].obs).trim(),
+      };
+      if (next[idx].qty <= 0) next.splice(idx, 1);
+      return next;
     }
     case "setQty": {
+      const idx = state.findIndex((i) => i.uid === action.uid);
+      if (idx < 0) return state;
       const next = state.slice();
-      if (!next[action.index]) return state;
       if (action.qty <= 0) {
-        next.splice(action.index, 1);
+        next.splice(idx, 1);
         return next;
       }
-      next[action.index] = { ...next[action.index], qty: action.qty };
+      next[idx] = { ...next[idx], qty: Math.floor(action.qty) };
       return next;
     }
-    case "remove": {
-      const next = state.slice();
-      next.splice(action.index, 1);
-      return next;
-    }
+    case "remove":
+      return state.filter((i) => i.uid !== action.uid);
     case "clear":
       return [];
     default:
@@ -78,13 +102,15 @@ function loadCart(): CartItem[] {
     const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
     if (!Array.isArray(raw)) return [];
     // Sanitiza item a item: ignora só os inválidos (dados antigos/incompatíveis),
-    // sem descartar o carrinho inteiro nem deixar a app quebrar.
+    // sem descartar o carrinho inteiro nem deixar a app quebrar. Carrinho do
+    // formato antigo (addons: string[], sem uid) é convertido aqui.
     return raw
       .filter((it) => it && typeof it === "object" && typeof it.id === "string" && it.id)
       .map((it) => ({
+        uid: typeof it.uid === "string" && it.uid ? it.uid : newUid(),
         id: String(it.id),
         qty: Number.isFinite(Number(it.qty)) && Number(it.qty) > 0 ? Math.floor(Number(it.qty)) : 1,
-        addons: Array.isArray(it.addons) ? it.addons.filter((a: unknown) => typeof a === "string") : [],
+        addons: sanitizeAddons(it.addons),
         obs: typeof it.obs === "string" ? it.obs : "",
         combo: it.combo === true,
       }));
@@ -96,9 +122,12 @@ function loadCart(): CartItem[] {
 // ---------- contexto ----------
 interface ShopValue {
   cart: CartItem[];
-  add: (id: string, qty: number, addons: string[], obs: string, combo?: boolean) => void;
-  setQty: (index: number, qty: number) => void;
-  remove: (index: number) => void;
+  /** Adiciona linhas. Hambúrguer/combo: passe UMA personalização por unidade. */
+  addItems: (productId: string, units: (ItemCustomization & { qty?: number })[]) => void;
+  /** Altera a personalização (e/ou qtd) de uma linha específica do carrinho. */
+  updateItem: (uid: string, patch: Partial<ItemCustomization> & { qty?: number }) => void;
+  setQty: (uid: string, qty: number) => void;
+  remove: (uid: string) => void;
   clear: () => void;
   // cálculos
   count: number;
@@ -121,7 +150,11 @@ interface ShopValue {
   openCategories: () => void;
   closeCategories: () => void;
   productId: string | null;
+  /** uid da linha do carrinho em edição (null = adicionando novas unidades). */
+  editingUid: string | null;
   openProduct: (id: string) => void;
+  /** Abre o produto para editar UMA linha/unidade do carrinho. */
+  editItem: (uid: string) => void;
   closeProduct: () => void;
   cartOpen: boolean;
   openCart: () => void;
@@ -142,6 +175,7 @@ export function ShopProvider({ children }: { children: ReactNode }) {
   const [neighborhoodId, setNeighborhoodId] = useState<string | null>(null);
   const [categoriesOpen, setCategoriesOpen] = useState(false);
   const [productId, setProductId] = useState<string | null>(null);
+  const [editingUid, setEditingUid] = useState<string | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const openingCheckoutRef = useRef(false); // trava anti clique-duplo na transição carrinho→checkout
@@ -163,14 +197,16 @@ export function ShopProvider({ children }: { children: ReactNode }) {
     }
   }, [cart]);
 
-  const unitPrice = (item: CartItem) => {
-    const p = findProduct(item.id);
-    if (!p) return 0;
-    const add = item.addons.reduce((s, aid) => {
-      const a = findAddon(aid);
-      return s + (a ? a.price : 0);
-    }, 0);
-    return p.price + add + (item.combo ? COMBO_PRICE : 0);
+  // Preço de UMA unidade da linha = base + adicionais (qtd × preço) + combo.
+  // Mesma conta usada no resumo, WhatsApp e payload (cart-items.ts).
+  const unitPrice = (item: CartItem) => cartItemDetail(item).unitPrice;
+
+  /** Transição segura entre sheets (fecha um, espera o render, abre o outro). */
+  const nextFrame = (cb: () => void) => {
+    const raf = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame
+      : (fn: FrameRequestCallback) => window.setTimeout(() => fn(0), 16);
+    raf(() => raf(cb));
   };
 
   const value = useMemo<ShopValue>(() => {
@@ -186,10 +222,21 @@ export function ShopProvider({ children }: { children: ReactNode }) {
 
     return {
       cart,
-      add: (id, qty, addons, obs, combo) =>
-        dispatch({ type: "add", item: { id, qty, addons, obs: obs.trim(), combo } }),
-      setQty: (index, qty) => dispatch({ type: "setQty", index, qty }),
-      remove: (index) => dispatch({ type: "remove", index }),
+      addItems: (productId, units) =>
+        dispatch({
+          type: "add",
+          items: units.map((u) => ({
+            uid: newUid(),
+            id: productId,
+            qty: Math.max(1, Math.floor(u.qty ?? 1)),
+            addons: sanitizeAddons(u.addons),
+            obs: u.obs.trim(),
+            combo: u.combo === true,
+          })),
+        }),
+      updateItem: (uid, patch) => dispatch({ type: "update", uid, patch }),
+      setQty: (uid, qty) => dispatch({ type: "setQty", uid, qty }),
+      remove: (uid) => dispatch({ type: "remove", uid }),
       clear: () => {
         dispatch({ type: "clear" });
         setNeighborhoodId(null);
@@ -218,8 +265,24 @@ export function ShopProvider({ children }: { children: ReactNode }) {
       openCategories: () => setCategoriesOpen(true),
       closeCategories: () => setCategoriesOpen(false),
       productId,
-      openProduct: (id) => setProductId(id),
-      closeProduct: () => setProductId(null),
+      editingUid,
+      openProduct: (id) => {
+        setEditingUid(null);
+        setProductId(id);
+      },
+      editItem: (uid) => {
+        const item = cart.find((i) => i.uid === uid);
+        if (!item) return;
+        setCartOpen(false);
+        nextFrame(() => {
+          setEditingUid(uid);
+          setProductId(item.id);
+        });
+      },
+      closeProduct: () => {
+        setProductId(null);
+        setEditingUid(null);
+      },
       cartOpen,
       openCart: () => setCartOpen(true),
       closeCart: () => setCartOpen(false),
@@ -233,13 +296,10 @@ export function ShopProvider({ children }: { children: ReactNode }) {
         if (openingCheckoutRef.current) return;
         openingCheckoutRef.current = true;
         setCartOpen(false);
-        const raf = typeof requestAnimationFrame === "function"
-          ? requestAnimationFrame
-          : (cb: FrameRequestCallback) => window.setTimeout(() => cb(0), 16);
-        raf(() => raf(() => {
+        nextFrame(() => {
           setCheckoutOpen(true);
           openingCheckoutRef.current = false;
-        }));
+        });
       },
       closeCheckout: () => setCheckoutOpen(false),
       customer,
@@ -253,7 +313,7 @@ export function ShopProvider({ children }: { children: ReactNode }) {
       },
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cart, coupon, neighborhoodId, categoriesOpen, productId, cartOpen, checkoutOpen, customer]);
+  }, [cart, coupon, neighborhoodId, categoriesOpen, productId, editingUid, cartOpen, checkoutOpen, customer]);
 
   return <ShopContext.Provider value={value}>{children}</ShopContext.Provider>;
 }

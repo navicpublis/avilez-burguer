@@ -17,6 +17,7 @@ import { ALL_STATUSES, STATUS_META } from "@/services/order-status";
 import { StatusBadge } from "@/components/order/StatusBadge";
 import { OrderTimeline } from "@/components/order/OrderTimeline";
 import { OrderMotoboy } from "@/admin/components/OrderMotoboy";
+import { OrderItemList } from "@/components/order/OrderItemList";
 
 /** Botões de mudança rápida de status (um clique, sem sair da tela). */
 function StatusButtons({ order }: { order: ManagedOrder }) {
@@ -240,27 +241,8 @@ export function OrderDetail({
           {/* itens */}
           <div className="mt-6">
             <div className="mb-2 text-[0.72rem] font-bold uppercase tracking-wider text-muted-foreground">Itens</div>
-            {order.items.map((it, i) => (
-              <div key={i} className="flex justify-between gap-2 border-b border-border py-2.5 last:border-0">
-                <div className="min-w-0">
-                  <div className="text-sm font-bold">{it.qty}× {it.name}</div>
-                  {it.addonsDetailed && it.addonsDetailed.length > 0 ? (
-                    <div className="mt-0.5 space-y-0.5">
-                      {it.addonsDetailed.map((a, k) => (
-                        <div key={k} className="flex justify-between gap-2 text-xs text-muted-foreground">
-                          <span>+ {a.name}</span>
-                          {a.price > 0 && <span>+ {formatCurrency(a.price)}</span>}
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    it.addons.length > 0 && <div className="text-xs text-muted-foreground">+ {it.addons.join(", ")}</div>
-                  )}
-                  {it.obs && <div className="text-xs italic text-muted-foreground">“{it.obs}”</div>}
-                </div>
-                <div className="shrink-0 font-display text-sm font-bold">{formatCurrency(it.lineTotal)}</div>
-              </div>
-            ))}
+            {/* cada unidade com base, adicionais (qtd × preço), obs e total */}
+            <OrderItemList items={order.items} />
           </div>
 
           {/* observações do pedido */}

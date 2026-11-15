@@ -1,4 +1,5 @@
 import { MessageCircle } from "lucide-react";
+import { OrderItemList } from "@/components/order/OrderItemList";
 
 import { Container } from "@/components/ui";
 import { Logo } from "@/components/layout/Logo";
@@ -69,16 +70,7 @@ export function OrderTrackingPage({ id }: { id: string }) {
             {/* resumo */}
             <div className="mt-4 rounded-2xl border border-border bg-card p-6">
               <div className="mb-3 text-[0.78rem] font-bold uppercase tracking-wider text-muted-foreground">Resumo</div>
-              {order.items.map((it, i) => (
-                <div key={i} className="flex justify-between gap-2 border-b border-border py-2 last:border-0">
-                  <div className="min-w-0">
-                    <div className="text-sm font-bold">{it.qty}× {it.name}</div>
-                    {it.addons.length > 0 && <div className="text-xs text-muted-foreground">+ {it.addons.join(", ")}</div>}
-                    {it.obs && <div className="text-xs italic text-muted-foreground">“{it.obs}”</div>}
-                  </div>
-                  <div className="shrink-0 font-display text-sm font-bold">{formatCurrency(it.lineTotal)}</div>
-                </div>
-              ))}
+              <OrderItemList items={order.items} />
               <div className="mt-3 flex items-center justify-between border-t border-border pt-3">
                 <span className="text-sm text-muted-foreground">Pagamento · {order.payment}</span>
                 <span className="font-display text-lg font-extrabold">{formatCurrency(order.total)}</span>

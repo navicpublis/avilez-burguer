@@ -11,7 +11,9 @@ import {
 } from "@/components/ui";
 import { cn } from "@/lib/utils";
 import { formatCurrency } from "@/utils/format";
-import { findProduct, findAddon, COMBO_PRICE, COMBO_LABEL } from "@/services/catalog-menu";
+import { buildOrderItems } from "@/services/cart-items";
+import { toRemoteItems } from "@/services/order-items";
+import { OrderItemList } from "@/components/order/OrderItemList";
 import {
   type CustomerData,
   type PaymentMethod,
@@ -55,7 +57,6 @@ export function CheckoutSheet() {
     checkoutOpen,
     closeCheckout,
     cart,
-    unitPrice,
     subtotal,
     fee,
     feeReady,
@@ -149,24 +150,9 @@ export function CheckoutSheet() {
 
   const selectedHood = selectedHoodEarly;
 
-  const orderItems: OrderItem[] = useMemo(
-    () =>
-      cart.map((it) => {
-        const p = findProduct(it.id);
-        const addons = it.addons.map((a) => findAddon(a)?.name ?? a);
-        if (it.combo) addons.unshift(`Combo (${COMBO_LABEL})`);
-        const u = unitPrice(it);
-        return {
-          name: p?.name ?? it.id,
-          qty: it.qty,
-          addons,
-          obs: it.obs,
-          unitPrice: u,
-          lineTotal: u * it.qty,
-        };
-      }),
-    [cart, unitPrice]
-  );
+  // Estrutura ÚNICA (order-items): a mesma lista alimenta o resumo, o payload
+  // do banco e a mensagem do WhatsApp — cada unidade com base + adicionais.
+  const orderItems: OrderItem[] = useMemo(() => buildOrderItems(cart), [cart]);
 
   function handleCoupon() {
     if (!couponCode.trim()) return;
@@ -200,6 +186,8 @@ export function CheckoutSheet() {
     const localId = generateOrderId();
     let orderId = localId;
     let tracking = trackingUrl(localId);
+    let finalItems: OrderItem[] = orderItems;
+    let finalTotals = { subtotal, fee, discount, total };
 
     try {
       // Com backend ativo: o pedido é SALVO NO BANCO antes de abrir o WhatsApp.
@@ -219,27 +207,20 @@ export function CheckoutSheet() {
           change_for: payment === "Dinheiro" && changeFor ? changeFor.replace(",", ".") : null,
           coupon_code: coupon,
           customer_notes: notes.trim(),
-          items: cart.map((it) => {
-            const p = findProduct(it.id);
-            const addons = it.addons.map((a) => {
-              const ad = findAddon(a);
-              return { name: ad?.name ?? a, price: ad?.price ?? 0 };
-            });
-            // combo = adicional dinâmico (a RPC soma ao unit_price base)
-            if (it.combo) addons.unshift({ name: `Combo (${COMBO_LABEL})`, price: COMBO_PRICE });
-            return {
-              product_id: it.id,
-              name: p?.name ?? it.id,
-              unit_price: p?.price ?? 0, // base; a RPC soma os adicionais
-              quantity: it.qty,
-              notes: it.obs,
-              addons,
-            };
-          }),
+          items: toRemoteItems(orderItems),
         };
         const res = await placeRemoteOrder(payload); // lança erro se falhar
         orderId = res.orderNumber;
         tracking = trackingUrl(res.publicToken);
+        // O WhatsApp sai com EXATAMENTE o que o banco gravou (itens e totais
+        // revalidados no servidor) — Admin, comanda e WhatsApp não divergem.
+        if (res.items) finalItems = res.items;
+        if (res.subtotal != null) finalTotals = {
+          subtotal: res.subtotal,
+          fee: res.fee ?? fee,
+          discount: res.discount ?? discount,
+          total: res.total ?? total,
+        };
       }
 
       const order: Order = {
@@ -249,12 +230,12 @@ export function CheckoutSheet() {
         customer: form,
         payment,
         changeFor: payment === "Dinheiro" && changeFor ? changeFor : null,
-        items: orderItems,
-        subtotal,
-        fee,
-        discount,
-        coupon,
-        total,
+        items: finalItems,
+        subtotal: finalTotals.subtotal,
+        fee: finalTotals.fee,
+        discount: finalTotals.discount,
+        coupon: finalTotals.discount > 0 ? coupon : null,
+        total: finalTotals.total,
         notes: notes.trim() || undefined,
         trackingUrl: tracking,
       };
@@ -469,20 +450,7 @@ export function CheckoutSheet() {
           {/* PASSO 4 — Resumo */}
           {step === 4 && (
             <div className="flex flex-col gap-3">
-              {orderItems.map((it, i) => (
-                <div key={i} className="border-b border-border pb-3 last:border-0">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="font-display font-bold">
-                      {it.qty}× {it.name}
-                    </span>
-                    <span className="font-display font-extrabold">{formatCurrency(it.lineTotal)}</span>
-                  </div>
-                  {it.addons.length > 0 && (
-                    <p className="mt-0.5 text-[0.8rem] text-muted-foreground">+ {it.addons.join(", ")}</p>
-                  )}
-                  {it.obs && <p className="mt-0.5 text-[0.8rem] italic text-muted-foreground">“{it.obs}”</p>}
-                </div>
-              ))}
+              <OrderItemList items={orderItems} />
 
               {emergencyMode ? (
                 <p className="mt-1 rounded-md border border-border bg-secondary px-3 py-2.5 text-[0.8rem] text-muted-foreground">

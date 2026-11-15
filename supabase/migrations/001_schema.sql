@@ -252,7 +252,7 @@ create index if not exists idx_order_items_order on order_items(order_id);
 create table if not exists order_item_addons (
   id                  uuid primary key default gen_random_uuid(),
   order_item_id       uuid not null references order_items(id) on delete cascade,
-  addon_id            uuid references addons(id) on delete set null,
+  addon_id            text references addons(id) on delete set null,   -- era uuid: FK incompatível com addons.id (text) impedia criar a tabela (ver 016)
   addon_name_snapshot text not null,
   price_snapshot      numeric(10,2) not null default 0
 );

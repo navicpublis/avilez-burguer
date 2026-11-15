@@ -29,6 +29,7 @@ import type { ManagedOrder } from "@/services/orders-store";
 import type { OrderStatus } from "@/services/order-status";
 import type { Review, ReviewStatus } from "@/services/reviews-store";
 import type { Note } from "@/services/notes-store";
+import { fromRemoteItem } from "@/services/order-items";
 
 const ok = () => isSupabaseConfigured && supabase !== null;
 
@@ -355,6 +356,42 @@ export async function pushMovement(m: Movement, newQty: number): Promise<void> {
 
 /* ─────────────────── PEDIDOS (admin) + status via RPC ─────────────────── */
 
+/**
+ * Lê `select * from <table> where <col> in (ids)` em LOTES.
+ *
+ * Antes era UMA requisição com TODOS os ids na URL: com o histórico crescendo,
+ * a URL de order_item_addons (1 uuid por item de pedido) estourava o limite do
+ * gateway e/ou o teto de 1000 linhas do PostgREST — o erro era engolido e os
+ * adicionais sumiam do Admin e da comanda. Lotes pequenos + erro propagado.
+ */
+async function selectIn(s: any, table: string, col: string, ids: string[], chunk = 80): Promise<any[]> {
+  const parts: string[][] = [];
+  for (let i = 0; i < ids.length; i += chunk) parts.push(ids.slice(i, i + chunk));
+  const results = await Promise.all(parts.map((part) => s.from(table).select("*").in(col, part)));
+  const out: any[] = [];
+  for (const { data, error } of results) {
+    if (error) throw new Error(`[AVILEZ][pedidos] falha ao ler ${table}: ${error.message}`);
+    out.push(...(data ?? []));
+  }
+  return out;
+}
+
+/** Igual ao selectIn, mas uma falha não derruba a lista de pedidos: registra
+ *  o erro no console (antes era engolido em silêncio) e segue sem aquele dado. */
+async function selectInSoft(s: any, table: string, col: string, ids: string[]): Promise<any[]> {
+  try {
+    return await selectIn(s, table, col, ids);
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.warn(e instanceof Error ? e.message : e);
+    return [];
+  }
+}
+
+const byPosition = (a: any, b: any) =>
+  (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) ||
+  String(a.id).localeCompare(String(b.id));
+
 export async function fetchAdminOrders(): Promise<ManagedOrder[] | null> {
   if (!ok()) return null;
   try {
@@ -367,28 +404,30 @@ export async function fetchAdminOrders(): Promise<ManagedOrder[] | null> {
     // fallback. Não altera criação de pedido, WhatsApp nem schema.
     const addrIds = orders.map((o: any) => o.address_id).filter((x: any): x is string => !!x);
     const [items, hist, addrs] = await Promise.all([
-      ids.length ? s.from("order_items").select("*").in("order_id", ids) : Promise.resolve({ data: [] as any[] }),
-      ids.length ? s.from("order_status_history").select("*").in("order_id", ids) : Promise.resolve({ data: [] as any[] }),
-      addrIds.length ? s.from("customer_addresses").select("*").in("id", addrIds) : Promise.resolve({ data: [] as any[] }),
+      selectInSoft(s, "order_items", "order_id", ids),
+      selectInSoft(s, "order_status_history", "order_id", ids),
+      selectInSoft(s, "customer_addresses", "id", addrIds),
     ]);
     // adicionais de cada item (inclui o "Combo (...)"), lidos do snapshot salvo
     // no pedido — mesma fonte que o WhatsApp usou ao criar o pedido.
-    const itemIds = (items.data ?? []).map((it: any) => it.id);
-    const itemAddons = itemIds.length
-      ? await s.from("order_item_addons").select("*").in("order_item_id", itemIds)
-      : { data: [] as any[] };
-    const addonsByItem = new Map<string, { name: string; price: number }[]>();
-    (itemAddons.data ?? []).forEach((a: any) => {
-      const list = addonsByItem.get(a.order_item_id) ?? [];
-      list.push({ name: a.addon_name_snapshot, price: Number(a.price_snapshot) || 0 });
-      addonsByItem.set(a.order_item_id, list);
+    const itemIds = items.map((it: any) => it.id);
+    const itemAddons = await selectInSoft(s, "order_item_addons", "order_item_id", itemIds);
+    if (itemIds.length && itemAddons.length === 0) {
+      // Itens existem mas nenhum adicional voltou: ou não há adicionais, ou a
+      // RLS de order_item_addons está bloqueando o admin (ver migration 016).
+      // eslint-disable-next-line no-console
+      console.info("[AVILEZ][pedidos] nenhum adicional retornado para", itemIds.length, "itens.");
+    }
+    const addonsByItem = new Map<string, any[]>();
+    itemAddons.sort(byPosition).forEach((a: any) => {
+      addonsByItem.set(a.order_item_id, [...(addonsByItem.get(a.order_item_id) ?? []), a]);
     });
     const addrById = new Map<string, any>();
-    (addrs.data ?? []).forEach((a: any) => addrById.set(a.id, a));
+    addrs.forEach((a: any) => addrById.set(a.id, a));
     const itemsByOrder = new Map<string, any[]>();
-    (items.data ?? []).forEach((it: any) => itemsByOrder.set(it.order_id, [...(itemsByOrder.get(it.order_id) ?? []), it]));
+    items.sort(byPosition).forEach((it: any) => itemsByOrder.set(it.order_id, [...(itemsByOrder.get(it.order_id) ?? []), it]));
     const histByOrder = new Map<string, any[]>();
-    (hist.data ?? []).forEach((h: any) => histByOrder.set(h.order_id, [...(histByOrder.get(h.order_id) ?? []), h]));
+    hist.forEach((h: any) => histByOrder.set(h.order_id, [...(histByOrder.get(h.order_id) ?? []), h]));
 
     return orders.map((o: any): ManagedOrder => {
       const a = o.address_id ? addrById.get(o.address_id) : null;
@@ -408,13 +447,8 @@ export async function fetchAdminOrders(): Promise<ManagedOrder[] | null> {
         reference: a?.reference ?? "", cep: a?.cep ?? "",
       },
       payment: o.payment_method, changeFor: o.change_for != null ? String(o.change_for) : null,
-      items: (itemsByOrder.get(o.id) ?? []).map((it: any) => ({
-        name: it.product_name_snapshot, qty: it.quantity,
-        addons: (addonsByItem.get(it.id) ?? []).map((a) => a.name),
-        addonsDetailed: addonsByItem.get(it.id) ?? [],
-        obs: it.notes ?? "",
-        unitPrice: Number(it.unit_price) || 0, lineTotal: Number(it.subtotal) || 0,
-      })),
+      // estrutura única (order-items): base, adicionais c/ quantidade, unidade
+      items: (itemsByOrder.get(o.id) ?? []).map((it: any) => fromRemoteItem(it, addonsByItem.get(it.id) ?? [])),
       subtotal: Number(o.subtotal) || 0, fee: Number(o.delivery_fee) || 0,
       discount: Number(o.discount) || 0, coupon: o.coupon_code ?? null, total: Number(o.total) || 0,
       notes: o.customer_notes || undefined,
@@ -427,7 +461,11 @@ export async function fetchAdminOrders(): Promise<ManagedOrder[] | null> {
       dbId: o.id,
       } as ManagedOrder;
     });
-  } catch { return null; }
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.warn("[AVILEZ][pedidos] erro ao ler pedidos do Supabase (mantendo a lista atual):", e);
+    return null;
+  }
 }
 
 /** Exclui um pedido (admin) via RPC segura. Lança em falha. */

@@ -29,6 +29,16 @@ export interface Addon {
   id: string;
   name: string;
   price: number;
+  groupId?: string;
+}
+
+/** Grupo de adicionais como o cliente vê (regra do cadastro: `max`). */
+export interface AddonGroupView {
+  id: string;
+  name: string;
+  /** máximo de unidades somadas no grupo (0 = sem limite). */
+  max: number;
+  addons: Addon[];
 }
 
 export { OBS_SUGGESTIONS } from "./menu-data";
@@ -78,7 +88,7 @@ export function findProduct(id: string): Product | undefined {
 /** Um adicional pelo id. */
 export function findAddon(id: string): Addon | undefined {
   const a = getCatalog().addons.find((x) => x.id === id);
-  return a ? { id: a.id, name: a.name, price: a.price } : undefined;
+  return a ? { id: a.id, name: a.name, price: a.price, groupId: a.groupId } : undefined;
 }
 
 /**
@@ -102,7 +112,23 @@ export function productAddons(productId: string): Addon[] {
       const go = (groupOrder.get(a.groupId) ?? 999) - (groupOrder.get(b.groupId) ?? 999);
       return go !== 0 ? go : a.order - b.order;
     })
-    .map((a) => ({ id: a.id, name: a.name, price: a.price }));
+    .map((a) => ({ id: a.id, name: a.name, price: a.price, groupId: a.groupId }));
+}
+
+/** Adicionais do produto agrupados pelo grupo do cadastro (com o limite `max`). */
+export function productAddonGroups(productId: string): AddonGroupView[] {
+  const cat = getCatalog();
+  const out: AddonGroupView[] = [];
+  for (const a of productAddons(productId)) {
+    let g = out.find((x) => x.id === (a.groupId ?? ""));
+    if (!g) {
+      const meta = cat.groups.find((x) => x.id === a.groupId);
+      g = { id: a.groupId ?? "", name: meta?.name ?? "Adicionais", max: Math.max(0, Math.floor(meta?.max ?? 0)), addons: [] };
+      out.push(g);
+    }
+    g.addons.push(a);
+  }
+  return out;
 }
 
 /** Assina mudanças do catálogo (reexport para conveniência). */

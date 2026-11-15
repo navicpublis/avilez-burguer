@@ -85,8 +85,12 @@ export function ManualOrderDrawer({
     };
     const orderItems: OrderItem[] = items.map(({ p, q }) => ({
       name: p.name,
+      productId: p.id,
       qty: q,
       addons: [],
+      addonItems: [],
+      addonsTotal: 0,
+      basePrice: p.price,
       obs: "",
       unitPrice: p.price,
       lineTotal: p.price * q,

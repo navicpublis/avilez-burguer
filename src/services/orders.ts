@@ -1,6 +1,12 @@
 import { supabase, isSupabaseConfigured, requireSupabase } from "@/lib/supabase";
 import { formatCurrency } from "@/utils/format";
 import { getSettings } from "@/services/settings-store";
+import {
+  itemTextBlock,
+  fromRemoteItem,
+  type OrderItem,
+  type RemoteOrderItem,
+} from "./order-items";
 
 /** WhatsApp da Avilez Burguer (destino do pedido). +55 21 97190-2603 */
 export const WHATSAPP_NUMBER = "5521971902603";
@@ -19,17 +25,8 @@ export interface CustomerData {
 
 export type PaymentMethod = "PIX" | "Dinheiro" | "Cartão na Entrega";
 
-/** Snapshot de um item no momento do pedido (bom para futura persistência). */
-export interface OrderItem {
-  name: string;
-  qty: number;
-  addons: string[];
-  obs: string;
-  unitPrice: number;
-  lineTotal: number;
-  /** Adicionais com preço (Admin/impressão). Opcional — o WhatsApp usa `addons`. */
-  addonsDetailed?: { name: string; price: number }[];
-}
+/** Item do pedido: estrutura ÚNICA definida em order-items.ts (reexportada). */
+export type { OrderItem, ItemAddon } from "./order-items";
 
 /**
  * Pedido — estrutura preparada para futura integração com banco (Supabase).
@@ -133,18 +130,8 @@ export function buildWhatsAppMessage(order: Order): string {
     if (customer.reference.trim()) addressLines.push(`Ref.: ${customer.reference}`);
   }
 
-  const itemBlocks = order.items.map((it) => {
-    const lines: string[] = [`${it.qty}x ${it.name}`];
-    it.addons.forEach((a) => lines.push(`+ ${a}`));
-    if (it.obs.trim()) {
-      lines.push("");
-      lines.push("Observação:");
-      lines.push(it.obs);
-    }
-    lines.push("");
-    lines.push(formatCurrency(it.lineTotal));
-    return lines.join("\n");
-  });
+  // Mesmo bloco/detalhamento usado no Admin e na comanda (order-items.ts).
+  const itemBlocks = order.items.map(itemTextBlock);
 
   const paymentLine =
     order.payment === "Dinheiro" && order.changeFor
@@ -223,15 +210,7 @@ export function whatsappUrl(order: Order): string {
 
 /* ─────────────────── Integração Supabase (pedidos) ─────────────────── */
 
-/** Item do pedido no formato esperado pela RPC create_order. */
-export interface RemoteOrderItem {
-  product_id: string | null;
-  name: string;
-  unit_price: number; // preço BASE do produto (a RPC soma os adicionais)
-  quantity: number;
-  notes: string;
-  addons: { name: string; price: number }[];
-}
+export type { RemoteOrderItem } from "./order-items";
 
 export interface RemoteOrderPayload {
   customer: { name: string; phone: string };
@@ -250,14 +229,38 @@ export interface RemoteOrderPayload {
  * order_number + public_token. Lança erro se algo falhar — o chamador NÃO
  * deve abrir o WhatsApp nesse caso.
  */
-export async function placeRemoteOrder(
-  payload: RemoteOrderPayload
-): Promise<{ publicToken: string; orderNumber: string }> {
+export interface PlacedRemoteOrder {
+  publicToken: string;
+  orderNumber: string;
+  /** Itens como o BANCO gravou (preço revalidado no catálogo). Ausente se a
+   *  RPC ainda for a antiga (antes da migration 016). */
+  items?: OrderItem[];
+  subtotal?: number;
+  fee?: number;
+  discount?: number;
+  total?: number;
+}
+
+export async function placeRemoteOrder(payload: RemoteOrderPayload): Promise<PlacedRemoteOrder> {
   const sb = requireSupabase();
   const { data, error } = await sb.rpc("create_order", { payload });
   if (error) throw new Error(error.message || "Falha ao registrar o pedido.");
   if (!data || !data.public_token) throw new Error("Resposta inválida do servidor.");
-  return { publicToken: String(data.public_token), orderNumber: String(data.order_number) };
+  const n = (x: unknown) => (x == null || !Number.isFinite(Number(x)) ? undefined : Number(x));
+  const items = Array.isArray(data.items)
+    ? (data.items as Record<string, unknown>[]).map((it) =>
+        fromRemoteItem(it, Array.isArray(it.addons) ? (it.addons as Record<string, unknown>[]) : [])
+      )
+    : undefined;
+  return {
+    publicToken: String(data.public_token),
+    orderNumber: String(data.order_number),
+    items: items && items.length ? items : undefined,
+    subtotal: n(data.subtotal),
+    fee: n(data.delivery_fee),
+    discount: n(data.discount),
+    total: n(data.total),
+  };
 }
 
 /**
@@ -270,14 +273,9 @@ export async function getRemoteOrderByToken(token: string): Promise<Order & { hi
   try {
     const { data, error } = await supabase.rpc("get_order_by_token", { p_token: token });
     if (error || !data) return null;
-    const items: OrderItem[] = (data.items ?? []).map((it: Record<string, unknown>) => ({
-      name: String(it.name ?? ""),
-      qty: Number(it.quantity ?? 1),
-      addons: [],
-      obs: String(it.notes ?? ""),
-      unitPrice: Number(it.unit_price ?? 0),
-      lineTotal: Number(it.subtotal ?? 0),
-    }));
+    const items: OrderItem[] = (data.items ?? []).map((it: Record<string, unknown>) =>
+      fromRemoteItem(it, Array.isArray(it.addons) ? (it.addons as Record<string, unknown>[]) : [])
+    );
     return {
       id: String(data.order_number ?? token),
       createdAt: String(data.created_at ?? new Date().toISOString()),
