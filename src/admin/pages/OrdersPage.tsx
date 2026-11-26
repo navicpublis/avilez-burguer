@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, startTransition, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Search,
   Eye,
@@ -9,11 +9,19 @@ import {
   Phone,
   CheckCircle2,
   ChevronRight,
+  RefreshCw,
 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { formatCurrency } from "@/utils/format";
-import { useOrders } from "@/hooks";
+import {
+  FEED_PERIODS,
+  loadMoreOrders,
+  refreshFeed,
+  setFeedFilter,
+  useOrdersFeed,
+  type FeedPeriod,
+} from "@/services/orders-feed";
 import {
   STATUS_META,
   advanceLabel,
@@ -90,8 +98,17 @@ function timeOf(iso: string): string {
   return new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 }
 
+function dayLabel(iso: string): string {
+  const d = new Date(iso);
+  const today = new Date();
+  if (d.toDateString() === today.toDateString()) return timeOf(iso);
+  return d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
 // ---------------- Card ----------------
-function OrderCard({
+// memo: só re-renderiza o card cujo pedido mudou (o relógio de 30s só
+// atualiza cards em andamento — ver `now` abaixo).
+const OrderCard = memo(function OrderCard({
   order,
   now,
   onOpen,
@@ -99,12 +116,13 @@ function OrderCard({
 }: {
   order: ManagedOrder;
   now: number;
-  onOpen: () => void;
-  onEdit: () => void;
+  onOpen: (key: string) => void;
+  onEdit: (key: string) => void;
 }) {
   const c = order.customer;
   const meta = STATUS_META[order.status];
-  const count = order.items.reduce((s, i) => s + i.qty, 0);
+  const count = order.itemCount ?? order.items.reduce((s, i) => s + i.qty, 0);
+  const key = order.dbId ?? order.id;
   const done = order.status === "entregue" || order.status === "cancelado";
   const { min, text } = elapsed(order.createdAt, now);
   const overdue = !done && min >= OVERDUE_MIN;
@@ -120,7 +138,7 @@ function OrderCard({
     setActionError(null);
     if (!isSupabaseConfigured) { advanceStatus(order.id); return; }
     setBusy(true);
-    const r = await advanceStatusRemote(order.id);
+    const r = await advanceStatusRemote(order);
     setBusy(false);
     if (!r.ok) setActionError(r.error ?? "Não foi possível atualizar o pedido.");
   }
@@ -129,7 +147,7 @@ function OrderCard({
     setActionError(null);
     if (!isSupabaseConfigured) { cancelOrder(order.id, reason); setConfirming(false); setReason(""); return; }
     setBusy(true);
-    const r = await cancelOrderRemoteAction(order.id, reason);
+    const r = await cancelOrderRemoteAction(order, reason);
     setBusy(false);
     if (r.ok) { setConfirming(false); setReason(""); }
     else setActionError(r.error ?? "Não foi possível cancelar o pedido.");
@@ -172,7 +190,7 @@ function OrderCard({
       <div className="mt-3 grid grid-cols-2 gap-y-1.5 border-t border-border pt-3 text-xs">
         <span className="text-muted-foreground">
           <Clock className="mr-1 inline size-3.5 align-[-2px]" />
-          {timeOf(order.createdAt)}
+          {dayLabel(order.createdAt)}
         </span>
         <span className="text-right text-muted-foreground">
           {count} {count === 1 ? "item" : "itens"} · {order.payment}
@@ -222,14 +240,14 @@ function OrderCard({
         <div className="mt-2 flex items-center gap-2">
           <button
             type="button"
-            onClick={onOpen}
+            onClick={() => onOpen(key)}
             className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-border text-xs font-semibold text-muted-foreground transition-colors hover:border-primary hover:text-primary"
           >
             <Eye className="size-4" /> Detalhes
           </button>
           <button
             type="button"
-            onClick={onEdit}
+            onClick={() => onEdit(key)}
             className="flex size-9 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:border-primary hover:text-primary"
             aria-label="Editar pedido"
           >
@@ -279,65 +297,122 @@ function OrderCard({
       )}
     </div>
   );
-}
+});
 
 // ---------------- Page ----------------
-/** OrdersPage — gestão de pedidos com avanço de status em 1 clique. */
+/**
+ * OrdersPage — gestão de pedidos com avanço de status em 1 clique.
+ * Carregamento inteligente: abre em "Hoje" + pedidos em andamento; histórico
+ * por período, paginado no servidor (20 por vez); detalhes só ao abrir.
+ */
 export function OrdersPage() {
-  const orders = useOrders();
+  const feed = useOrdersFeed();
+  const { filter, orders } = feed;
   const now = useNow();
-  const [filter, setFilter] = useState<FilterKey>("todos");
-  const [query, setQuery] = useState("");
-  const [openId, setOpenId] = useState<string | null>(null);
-  const [editId, setEditId] = useState<string | null>(null);
+  const [query, setQuery] = useState(filter.search);
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [editKey, setEditKey] = useState<string | null>(null);
+  const [customFrom, setCustomFrom] = useState(filter.customFrom ?? "");
+  const [customTo, setCustomTo] = useState(filter.customTo ?? "");
 
-  const counts = useMemo(() => {
-    const c: Record<string, number> = { todos: orders.length };
-    orders.forEach((o) => (c[o.status] = (c[o.status] || 0) + 1));
-    return c;
-  }, [orders]);
+  // busca no servidor, com espera de 400ms (não dispara a cada tecla)
+  useEffect(() => {
+    if (query === filter.search) return;
+    const t = window.setTimeout(() => startTransition(() => setFeedFilter({ search: query.trim() })), 400);
+    return () => window.clearTimeout(t);
+  }, [query, filter.search]);
 
-  const filtered = useMemo(() => {
-    const q = query.toLowerCase().trim();
-    const qDigits = q.replace(/\D/g, "");
-    let list = orders.filter((o) => filter === "todos" || o.status === filter);
-    if (q) {
-      list = list.filter((o) => {
-        const byText =
-          o.id.toLowerCase().includes(q) ||
-          o.customer.name.toLowerCase().includes(q) ||
-          o.customer.neighborhood.toLowerCase().includes(q);
-        const byPhone = qDigits !== "" && o.customer.phone.replace(/\D/g, "").includes(qDigits);
-        return byText || byPhone;
-      });
-    }
-    return list;
-  }, [orders, filter, query]);
+  const onOpen = useCallback((k: string) => setOpenKey(k), []);
+  const onEdit = useCallback((k: string) => setEditKey(k), []);
 
   const sections = useMemo(() => {
-    if (filter !== "todos") {
-      return [{ label: FILTERS.find((f) => f.key === filter)?.label ?? "", items: filtered }];
+    if (filter.status !== "todos") {
+      return [{ label: FILTERS.find((f) => f.key === filter.status)?.label ?? "", items: orders }];
     }
     return GROUPS.map((g) => ({
       label: g.label,
-      items: filtered.filter((o) => g.statuses.includes(o.status)),
+      items: orders.filter((o) => g.statuses.includes(o.status)),
     })).filter((s) => s.items.length > 0);
-  }, [filter, filtered]);
+  }, [filter.status, orders]);
 
-  const open = openId ? orders.find((o) => o.id === openId) ?? null : null;
-  const editing = editId ? orders.find((o) => o.id === editId) ?? null : null;
+  const totalCount = feed.counts ? Object.values(feed.counts).reduce((a, b) => a + b, 0) : null;
+  const find = (k: string | null) => (k ? orders.find((o) => (o.dbId ?? o.id) === k) ?? null : null);
+  const open = find(openKey);
+  const editing = find(editKey);
+
+  function choosePeriod(p: FeedPeriod) {
+    if (p === "custom") {
+      startTransition(() => setFeedFilter({ period: "custom", customFrom: customFrom || undefined, customTo: customTo || undefined }));
+      return;
+    }
+    startTransition(() => setFeedFilter({ period: p }));
+  }
+  function applyCustom(from: string, to: string) {
+    setCustomFrom(from);
+    setCustomTo(to);
+    if (from && to) startTransition(() => setFeedFilter({ period: "custom", customFrom: from <= to ? from : to, customTo: from <= to ? to : from }));
+  }
+
+  const chip = (active: boolean) =>
+    cn(
+      "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-sm font-semibold transition-colors",
+      active ? "border-primary bg-primary/10 text-primary" : "border-border text-muted-foreground hover:bg-secondary"
+    );
 
   return (
-    <main className="w-full max-w-[1500px] px-6 py-7 pb-12">
-      <div className="mb-6">
-        <h1 className="font-condensed text-[2.2rem] uppercase leading-none tracking-tight">Pedidos</h1>
-        <p className="mt-1.5 text-sm text-muted-foreground">
-          Avance cada pedido com um clique — atualiza o cliente em tempo real
-        </p>
+    <main className="w-full max-w-[1500px] px-4 py-6 pb-12 sm:px-6 sm:py-7">
+      <div className="mb-5 flex items-start justify-between gap-3">
+        <div>
+          <h1 className="font-condensed text-[2.2rem] uppercase leading-none tracking-tight">Pedidos</h1>
+          <p className="mt-1.5 text-sm text-muted-foreground">
+            Avance cada pedido com um clique — atualiza o cliente em tempo real
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshFeed()}
+          disabled={feed.loading}
+          aria-label="Atualizar lista"
+          className="flex size-10 shrink-0 items-center justify-center rounded-full border border-border text-muted-foreground hover:bg-secondary disabled:opacity-50"
+        >
+          <RefreshCw className={cn("size-4", feed.loading && "animate-spin")} />
+        </button>
       </div>
 
+      {/* período (histórico sob demanda) */}
+      <div className="-mx-4 mb-3 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0">
+        {FEED_PERIODS.map((p) => (
+          <button key={p.key} type="button" onClick={() => choosePeriod(p.key)} className={chip(filter.period === p.key)}>
+            {p.label}
+          </button>
+        ))}
+      </div>
+      {filter.period === "custom" && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+          <label className="flex items-center gap-1.5 text-muted-foreground">
+            De
+            <input
+              type="date"
+              value={customFrom}
+              onChange={(e) => applyCustom(e.target.value, customTo)}
+              className="h-10 rounded-md border border-border bg-card px-2 text-foreground focus-visible:border-primary focus-visible:outline-none"
+            />
+          </label>
+          <label className="flex items-center gap-1.5 text-muted-foreground">
+            até
+            <input
+              type="date"
+              value={customTo}
+              onChange={(e) => applyCustom(customFrom, e.target.value)}
+              className="h-10 rounded-md border border-border bg-card px-2 text-foreground focus-visible:border-primary focus-visible:outline-none"
+            />
+          </label>
+          {(!customFrom || !customTo) && <span className="text-xs text-muted-foreground">Escolha as duas datas.</span>}
+        </div>
+      )}
+
       {/* busca */}
-      <div className="mb-4">
+      <div className="mb-3">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3.5 top-1/2 size-[1.05rem] -translate-y-1/2 text-muted-foreground" />
           <input
@@ -349,35 +424,48 @@ export function OrdersPage() {
         </div>
       </div>
 
-      {/* filtros com contagem */}
-      <div className="mb-6 flex flex-wrap gap-2">
-        {FILTERS.map((f) => (
-          <button
-            key={f.key}
-            type="button"
-            onClick={() => setFilter(f.key)}
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-sm font-semibold transition-colors",
-              filter === f.key
-                ? "border-primary bg-primary/10 text-primary"
-                : "border-border text-muted-foreground hover:bg-secondary"
-            )}
-          >
-            {f.label}
-            <span className={cn("rounded-full px-1.5 text-xs", filter === f.key ? "bg-primary/20" : "bg-secondary")}>
-              {counts[f.key] ?? 0}
-            </span>
-          </button>
-        ))}
+      {/* status com contagem (do servidor, no período) */}
+      <div className="-mx-4 mb-6 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0">
+        {FILTERS.map((f) => {
+          const n = f.key === "todos" ? totalCount : feed.counts ? feed.counts[f.key] ?? 0 : null;
+          return (
+            <button
+              key={f.key}
+              type="button"
+              onClick={() => startTransition(() => setFeedFilter({ status: f.key }))}
+              className={chip(filter.status === f.key)}
+            >
+              {f.label}
+              {n != null && (
+                <span className={cn("rounded-full px-1.5 text-xs", filter.status === f.key ? "bg-primary/20" : "bg-secondary")}>{n}</span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
+      {feed.error && (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-300">
+          <span>Não foi possível carregar os pedidos. {feed.error}</span>
+          <button type="button" onClick={() => void refreshFeed()} className="shrink-0 font-bold underline">
+            Tentar de novo
+          </button>
+        </div>
+      )}
+
       {/* seções */}
-      {sections.length === 0 ? (
+      {feed.loading && orders.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-border py-16 text-center text-muted-foreground">
-          Nenhum pedido encontrado.
+          Carregando pedidos…
+        </div>
+      ) : sections.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-border py-16 text-center text-muted-foreground">
+          {filter.period === "custom" && (!filter.customFrom || !filter.customTo)
+            ? "Escolha o período para ver os pedidos."
+            : "Nenhum pedido encontrado neste filtro."}
         </div>
       ) : (
-        <div className="flex flex-col gap-8">
+        <div className={cn("flex flex-col gap-8", feed.loading && "opacity-60")}>
           {sections.map((sec) => (
             <section key={sec.label}>
               <div className="mb-3 flex items-center gap-2">
@@ -389,11 +477,13 @@ export function OrdersPage() {
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
                 {sec.items.map((o) => (
                   <OrderCard
-                    key={o.id}
+                    key={o.dbId ?? o.id}
                     order={o}
-                    now={now}
-                    onOpen={() => setOpenId(o.id)}
-                    onEdit={() => setEditId(o.id)}
+                    // só pedidos em aberto mostram "há X min": os concluídos
+                    // não re-renderizam a cada tique do relógio
+                    now={o.status === "entregue" || o.status === "cancelado" ? 0 : now}
+                    onOpen={onOpen}
+                    onEdit={onEdit}
                   />
                 ))}
               </div>
@@ -402,8 +492,27 @@ export function OrdersPage() {
         </div>
       )}
 
-      {open && <OrderDetail order={open} onClose={() => setOpenId(null)} />}
-      {editing && <OrderDetail order={editing} startEditing onClose={() => setEditId(null)} />}
+      {/* paginação real: próxima página só quando pedida */}
+      {feed.hasMore && (
+        <div className="mt-8 flex justify-center">
+          <button
+            type="button"
+            onClick={() => void loadMoreOrders()}
+            disabled={feed.loadingMore}
+            className="h-11 rounded-lg border border-border px-6 text-sm font-bold text-foreground hover:bg-secondary disabled:opacity-60"
+          >
+            {feed.loadingMore ? "Carregando…" : "Carregar mais pedidos"}
+          </button>
+        </div>
+      )}
+      {!feed.hasMore && orders.length > 0 && !feed.loading && (
+        <p className="mt-8 text-center text-xs text-muted-foreground">
+          {filter.period === "hoje" ? "Esses são os pedidos de hoje e os que estão em andamento." : "Fim da lista deste período."}
+        </p>
+      )}
+
+      {open && <OrderDetail order={open} onClose={() => setOpenKey(null)} />}
+      {editing && <OrderDetail order={editing} startEditing onClose={() => setEditKey(null)} />}
     </main>
   );
 }

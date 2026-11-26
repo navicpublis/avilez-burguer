@@ -1,7 +1,8 @@
 import { useMemo } from "react";
 import { AlertTriangle, Package, ShoppingCart, X } from "lucide-react";
 
-import { useStock, useCatalog, useOrders } from "@/hooks";
+import { useStock, useCatalog } from "@/hooks";
+import { useRecentOrderNotifs } from "@/services/orders-feed";
 import { stockNotifications } from "@/services/stock-store";
 
 interface Notif {
@@ -15,7 +16,9 @@ interface Notif {
 export function NotificationsList() {
   useStock();
   const catalog = useCatalog();
-  const orders = useOrders();
+  // consulta mínima (últimas 24h, poucas colunas) — antes o sino baixava o
+  // histórico COMPLETO de pedidos com itens só para mostrar até 8 avisos.
+  const orders = useRecentOrderNotifs();
 
   const notifs = useMemo<Notif[]>(() => {
     const out: Notif[] = [];
@@ -38,9 +41,7 @@ export function NotificationsList() {
       );
 
     // pedidos recebidos e cancelados nas últimas 24h
-    const dayAgo = Date.now() - 86400000;
     orders
-      .filter((o) => new Date(o.createdAt).getTime() >= dayAgo)
       .slice(0, 8)
       .forEach((o) => {
         if (o.status === "cancelado") {

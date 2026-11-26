@@ -40,10 +40,20 @@ export interface ManagedOrder extends Omit<Order, "status"> {
   dbId?: string;
   /** Token público (rastreio). */
   publicToken?: string;
+  /** Nº de unidades (listagem leve, sem carregar os itens). */
+  itemCount?: number;
+  /** false = linha da listagem; itens/histórico/endereço completo vêm sob demanda. */
+  detailLoaded?: boolean;
 }
 
 // ---------- persistência ----------
+// Histórico vindo do Supabase fica EM MEMÓRIA: com milhares de pedidos (com
+// itens) o JSON passa do limite do localStorage (~5 MB) e a gravação falhava
+// em silêncio — Relatórios/Clientes ficavam vazios ou velhos. O localStorage
+// segue sendo usado só no modo local (sem Supabase / pedidos manuais antigos).
+let memory: (Order | ManagedOrder)[] | null = null;
 function readRaw(): Order[] {
+  if (memory) return memory.slice() as Order[];
   try {
     const r = JSON.parse(localStorage.getItem(KEY) || "[]");
     return Array.isArray(r) ? r : [];
@@ -52,6 +62,10 @@ function readRaw(): Order[] {
   }
 }
 function writeRaw(list: (Order | ManagedOrder)[]): void {
+  if (memory) {
+    memory = list;
+    return;
+  }
   try {
     localStorage.setItem(KEY, JSON.stringify(list));
   } catch {
@@ -69,17 +83,68 @@ function normalize(o: Order & { history?: StatusEvent[]; cancelReason?: string }
 }
 
 // ---------- hidratação (Supabase → mirror local) ----------
-// Com Supabase + admin autenticado (RLS), o admin lê os pedidos reais do banco
-// (cross-device). O mirror local mantém a UI síncrona; o Realtime chama isto.
-export async function hydrateAdminOrders(): Promise<void> {
-  if (!isSupabaseConfigured) return;
-  const remote = await fetchAdminOrders();
-  if (remote) {
-    writeRaw(remote);
+// HISTÓRICO COMPLETO (com itens) — usado por Relatórios/Clientes/Dashboard.
+// ANTES: rodava no import do módulo (inclusive no site do cliente e em toda
+// tela do painel) e de novo a CADA evento Realtime, em cada hook montado.
+// AGORA: só quando uma tela que precisa do histórico está aberta
+// (useOrders), com uma única requisição em andamento por vez.
+let hydrating: Promise<void> | null = null;
+let hydratedAt = 0;
+export function hydrateAdminOrders(): Promise<void> {
+  if (!isSupabaseConfigured) return Promise.resolve();
+  if (hydrating) return hydrating;
+  hydrating = (async () => {
+    try {
+      const remote = await fetchAdminOrders();
+      if (remote) {
+        memory = remote;
+        hydratedAt = Date.now();
+        broadcast();
+      }
+    } finally {
+      hydrating = null;
+    }
+  })();
+  return hydrating;
+}
+
+/** Hidrata se nunca hidratou nesta sessão ou se está velho (padrão 60s). */
+export function ensureFullHistory(maxAgeMs = 60000): Promise<void> {
+  if (!isSupabaseConfigured) return Promise.resolve();
+  if (Date.now() - hydratedAt < maxAgeMs) return Promise.resolve();
+  return hydrateAdminOrders();
+}
+
+// ---------- patches locais (sem recarregar o histórico) ----------
+// Depois de uma ação bem-sucedida no servidor (status, cancelamento, exclusão),
+// só o pedido afetado é atualizado aqui e nos ouvintes (feed da aba Pedidos).
+export type OrderPatch = Partial<Pick<ManagedOrder, "status" | "cancelReason" | "customer">> & { deleted?: boolean };
+type PatchListener = (dbIdOrId: string, patch: OrderPatch) => void;
+const patchListeners = new Set<PatchListener>();
+export function onOrderPatched(l: PatchListener): () => void {
+  patchListeners.add(l);
+  return () => patchListeners.delete(l);
+}
+/** Aplica a mudança no mirror local (se o pedido estiver lá) e avisa o feed. */
+export function patchOrderLocal(key: string, patch: OrderPatch): void {
+  const raw = readRaw();
+  const idx = raw.findIndex((o) => o.id === key || (o as ManagedOrder).dbId === key);
+  if (idx >= 0) {
+    if (patch.deleted) raw.splice(idx, 1);
+    else {
+      const cur = normalize(raw[idx]);
+      const next: ManagedOrder = { ...cur, ...patch } as ManagedOrder;
+      if (patch.status && patch.status !== cur.status) {
+        next.history = [...cur.history, { status: patch.status, at: new Date().toISOString() }];
+      }
+      delete (next as OrderPatch).deleted;
+      raw[idx] = next;
+    }
+    writeRaw(raw);
     broadcast();
   }
+  patchListeners.forEach((l) => l(key, patch));
 }
-if (isSupabaseConfigured) void hydrateAdminOrders();
 
 // ---------- API pública ----------
 export function listOrders(): ManagedOrder[] {
@@ -120,16 +185,23 @@ export function advanceStatus(id: string): void {
  * idempotente ao confirmar + Realtime). Retorna erro estruturado (ex.: estoque
  * insuficiente) para a UI mostrar — NUNCA finge sucesso local.
  */
-export async function setStatusRemote(id: string, status: OrderStatus): Promise<{ ok: boolean; error?: string }> {
+/** Aceita o pedido (preferível: traz o dbId) ou o número do pedido. */
+type OrderRef = string | Pick<ManagedOrder, "id" | "dbId" | "status">;
+function resolve(ref: OrderRef): Pick<ManagedOrder, "id" | "dbId" | "status"> | null {
+  return typeof ref === "string" ? getOrder(ref) : ref;
+}
+
+export async function setStatusRemote(ref: OrderRef, status: OrderStatus): Promise<{ ok: boolean; error?: string }> {
+  const order = resolve(ref);
   if (!isSupabaseConfigured) {
-    updateStatus(id, status);
+    if (order) updateStatus(order.id, status);
     return { ok: true };
   }
-  const order = getOrder(id);
   if (!order?.dbId) return { ok: false, error: "Pedido não encontrado no servidor." };
   try {
     await changeStatusRemote(order.dbId, status);
-    await hydrateAdminOrders();
+    // só este pedido muda na tela; o Realtime confirma em seguida
+    patchOrderLocal(order.dbId, { status });
     return { ok: true };
   } catch (e) {
     const msg = e instanceof Error ? e.message : "";
@@ -141,12 +213,12 @@ export async function setStatusRemote(id: string, status: OrderStatus): Promise<
   }
 }
 
-export async function advanceStatusRemote(id: string): Promise<{ ok: boolean; error?: string }> {
-  const current = getOrder(id);
+export async function advanceStatusRemote(ref: OrderRef): Promise<{ ok: boolean; error?: string }> {
+  const current = resolve(ref);
   if (!current) return { ok: false, error: "Pedido não encontrado." };
   const next = nextStatus(current.status);
   if (!next) return { ok: true };
-  return setStatusRemote(id, next);
+  return setStatusRemote(current, next);
 }
 
 /** Remove o pedido do mirror local (usado no fallback sem Supabase). */
@@ -160,32 +232,33 @@ export function deleteOrder(id: string): void {
  * Exclui um pedido. Com Supabase, chama a RPC segura (admin) e re-hidrata do
  * banco; sem Supabase, remove do mirror local. Retorna {ok,error} p/ a UI.
  */
-export async function deleteOrderRemoteAction(id: string): Promise<{ ok: boolean; error?: string }> {
+export async function deleteOrderRemoteAction(ref: OrderRef): Promise<{ ok: boolean; error?: string }> {
+  const order = resolve(ref);
   if (!isSupabaseConfigured) {
-    deleteOrder(id);
+    if (order) deleteOrder(order.id);
+    if (order) patchListeners.forEach((l) => l(order.id, { deleted: true }));
     return { ok: true };
   }
-  const order = getOrder(id);
   if (!order?.dbId) return { ok: false, error: "Pedido não encontrado no servidor." };
   try {
     await deleteOrderRemote(order.dbId);
-    await hydrateAdminOrders();
+    patchOrderLocal(order.dbId, { deleted: true });
     return { ok: true };
   } catch {
     return { ok: false, error: "Não foi possível excluir o pedido. Tente novamente." };
   }
 }
 
-export async function cancelOrderRemoteAction(id: string, reason: string): Promise<{ ok: boolean; error?: string }> {
+export async function cancelOrderRemoteAction(ref: OrderRef, reason: string): Promise<{ ok: boolean; error?: string }> {
+  const order = resolve(ref);
   if (!isSupabaseConfigured) {
-    cancelOrder(id, reason);
+    if (order) cancelOrder(order.id, reason);
     return { ok: true };
   }
-  const order = getOrder(id);
   if (!order?.dbId) return { ok: false, error: "Pedido não encontrado no servidor." };
   try {
     await cancelOrderRemote(order.dbId, reason);
-    await hydrateAdminOrders();
+    patchOrderLocal(order.dbId, { status: "cancelado", cancelReason: reason.trim() || "Sem motivo informado" });
     return { ok: true };
   } catch {
     return { ok: false, error: "Não foi possível cancelar o pedido. Tente novamente." };
@@ -228,6 +301,13 @@ export function updateOrderCustomer(id: string, customer: CustomerData): void {
   list[idx] = { ...list[idx], customer };
   writeRaw(list);
   broadcast();
+}
+
+/** Edição de cliente/entrega vinda da aba Pedidos (pedido pode não estar no
+ *  mirror). Mesmo comportamento de antes: alteração LOCAL, não vai ao banco. */
+export function updateOrderCustomerLocal(order: Pick<ManagedOrder, "id" | "dbId">, customer: CustomerData): void {
+  updateOrderCustomer(order.id, customer);
+  patchListeners.forEach((l) => l(order.dbId ?? order.id, { customer }));
 }
 
 // ---------- pub/sub (tempo real) ----------

@@ -392,75 +392,262 @@ const byPosition = (a: any, b: any) =>
   (a.position ?? Number.MAX_SAFE_INTEGER) - (b.position ?? Number.MAX_SAFE_INTEGER) ||
   String(a.id).localeCompare(String(b.id));
 
+/* ═════════════════════════ PEDIDOS (Admin) ═════════════════════════
+ * Duas formas de ler pedidos:
+ *  1) LISTAGEM LEVE paginada no servidor (aba Pedidos): só colunas da tabela
+ *     `orders` + contagem de itens, 20 por página, cursor (created_at,id).
+ *  2) DETALHE sob demanda (ao abrir um pedido): itens, adicionais com
+ *     quantidade, histórico de status e endereço completo — de UM pedido.
+ * O histórico completo (relatórios/clientes) continua em fetchAdminOrders,
+ * mas agora só roda quando uma tela que precisa dele é aberta.
+ */
+
+/** Colunas que a listagem usa (nada de itens/adicionais/histórico). */
+export const ORDER_LIST_COLUMNS =
+  "id,order_number,created_at,status,payment_method,change_for,subtotal,delivery_fee,discount,total," +
+  "coupon_code,customer_name,customer_phone,delivery_zone_name,address_snapshot,customer_notes," +
+  "cancellation_reason,public_token,address_id";
+
+export const ACTIVE_STATUSES: OrderStatus[] = ["recebido", "confirmado", "producao", "entrega"];
+
+export interface OrderDetailData {
+  items: ReturnType<typeof fromRemoteItem>[];
+  history: { status: OrderStatus; at: string }[];
+  address: { street?: string; number?: string; complement?: string; reference?: string; cep?: string } | null;
+}
+
+/** Linha de `orders` → ManagedOrder (detalhe opcional). Sem detalhe, `items`
+ *  fica vazio e `detailLoaded` = false (a listagem usa `itemCount`). */
+export function rowToManagedOrder(o: any, detail?: OrderDetailData | null, itemCount?: number): ManagedOrder {
+  const a = detail?.address ?? null;
+  // fallback: address_snapshot é "Rua, Número" (gravado pelo create_order)
+  const snap = String(o.address_snapshot ?? "");
+  const snapNumIdx = snap.lastIndexOf(",");
+  const snapStreet = snapNumIdx >= 0 ? snap.slice(0, snapNumIdx).trim() : snap.trim();
+  const snapNumber = snapNumIdx >= 0 ? snap.slice(snapNumIdx + 1).trim() : "";
+  return {
+    id: o.order_number ?? o.id,
+    createdAt: o.created_at,
+    status: o.status as OrderStatus,
+    customer: {
+      name: o.customer_name ?? "", phone: o.customer_phone ?? "",
+      street: a?.street || snapStreet, number: a?.number || snapNumber,
+      complement: a?.complement ?? "", neighborhood: o.delivery_zone_name ?? "",
+      reference: a?.reference ?? "", cep: a?.cep ?? "",
+    },
+    payment: o.payment_method, changeFor: o.change_for != null ? String(o.change_for) : null,
+    // estrutura única (order-items): base, adicionais c/ quantidade, unidade
+    items: detail?.items ?? [],
+    subtotal: Number(o.subtotal) || 0, fee: Number(o.delivery_fee) || 0,
+    discount: Number(o.discount) || 0, coupon: o.coupon_code ?? null, total: Number(o.total) || 0,
+    notes: o.customer_notes || undefined,
+    trackingUrl: "",
+    history: detail?.history ?? [],
+    cancelReason: o.cancellation_reason ?? undefined,
+    publicToken: o.public_token,
+    dbId: o.id,
+    itemCount: detail ? detail.items.reduce((s, i) => s + i.qty, 0) : itemCount,
+    detailLoaded: !!detail,
+  } as ManagedOrder;
+}
+
+/** Agrupa linhas por uma coluna. */
+function groupBy(rows: any[], col: string): Map<string, any[]> {
+  const m = new Map<string, any[]>();
+  rows.forEach((r) => m.set(r[col], [...(m.get(r[col]) ?? []), r]));
+  return m;
+}
+
+/** Monta o detalhe (itens+adicionais+histórico+endereço) de VÁRIOS pedidos. */
+async function loadDetails(s: any, orders: any[]): Promise<Map<string, OrderDetailData>> {
+  const ids = orders.map((o: any) => o.id);
+  const addrIds = orders.map((o: any) => o.address_id).filter((x: any): x is string => !!x);
+  const [items, hist, addrs] = await Promise.all([
+    selectInSoft(s, "order_items", "order_id", ids),
+    selectInSoft(s, "order_status_history", "order_id", ids),
+    selectInSoft(s, "customer_addresses", "id", addrIds),
+  ]);
+  // adicionais de cada item (inclui o "Combo (...)"), do snapshot do pedido
+  const itemAddons = await selectInSoft(s, "order_item_addons", "order_item_id", items.map((it: any) => it.id));
+  const addonsByItem = groupBy(itemAddons.sort(byPosition), "order_item_id");
+  const itemsByOrder = groupBy(items.sort(byPosition), "order_id");
+  const histByOrder = groupBy(hist, "order_id");
+  const addrById = new Map<string, any>(addrs.map((a: any) => [a.id, a]));
+  const out = new Map<string, OrderDetailData>();
+  for (const o of orders) {
+    out.set(o.id, {
+      items: (itemsByOrder.get(o.id) ?? []).map((it: any) => fromRemoteItem(it, addonsByItem.get(it.id) ?? [])),
+      history: (histByOrder.get(o.id) ?? [])
+        .sort((a2: any, b2: any) => String(a2.created_at).localeCompare(String(b2.created_at)))
+        .map((h: any) => ({ status: h.new_status as OrderStatus, at: h.created_at })),
+      address: o.address_id ? addrById.get(o.address_id) ?? null : null,
+    });
+  }
+  return out;
+}
+
+/** Soma de unidades por pedido (para "N itens" no card), só dos ids pedidos. */
+async function itemCounts(s: any, ids: string[]): Promise<Map<string, number>> {
+  const m = new Map<string, number>();
+  if (!ids.length) return m;
+  const { data, error } = await s.from("order_items").select("order_id,quantity").in("order_id", ids);
+  if (error) {
+    // eslint-disable-next-line no-console
+    console.warn("[AVILEZ][pedidos] contagem de itens:", error.message);
+    return m;
+  }
+  (data ?? []).forEach((r: any) => m.set(r.order_id, (m.get(r.order_id) ?? 0) + (Number(r.quantity) || 0)));
+  return m;
+}
+
+export interface OrdersPageQuery {
+  /** ISO inclusivo. Omitido = sem limite inferior (histórico completo). */
+  from?: string;
+  /** ISO exclusivo. Omitido = até agora. */
+  to?: string;
+  statuses?: OrderStatus[];
+  /** Busca por nº do pedido, nome, telefone ou bairro. */
+  search?: string;
+  /** Cursor da página anterior (último pedido recebido). */
+  cursor?: { createdAt: string; id: string } | null;
+  limit?: number;
+}
+
+export interface OrdersPageResult {
+  orders: ManagedOrder[];
+  /** Cursor para a próxima página (null = acabou). */
+  nextCursor: { createdAt: string; id: string } | null;
+}
+
+/** Texto seguro para os filtros `or()` do PostgREST (sem , ( ) " % *). */
+function cleanSearch(q: string): string {
+  return q.replace(/[,()"%*\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+}
+
+/**
+ * Uma página de pedidos, do mais recente ao mais antigo, filtrada NO SERVIDOR.
+ * Paginação por cursor (keyset) em (created_at desc, id desc): um pedido novo
+ * chegando entre duas páginas não desloca a lista — sem duplicar nem pular.
+ */
+export async function fetchOrdersPage(q: OrdersPageQuery): Promise<OrdersPageResult> {
+  if (!ok()) throw new Error("Supabase não configurado.");
+  const s = supabase!;
+  const limit = Math.min(Math.max(q.limit ?? 20, 1), 100);
+  let req = s
+    .from("orders")
+    .select(ORDER_LIST_COLUMNS)
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(limit + 1);
+  if (q.from) req = req.gte("created_at", q.from);
+  if (q.to) req = req.lt("created_at", q.to);
+  if (q.statuses && q.statuses.length) req = req.in("status", q.statuses);
+  const term = cleanSearch(q.search ?? "");
+  if (term) {
+    const digits = term.replace(/\D/g, "");
+    // telefone só quando a busca é um número (senão "Cliente 123" casaria
+    // com qualquer telefone que tenha 1, 2 e 3)
+    const isPhone = /^[\d\s()+-]+$/.test(term) && digits.length >= 3;
+    const parts = [
+      `order_number.ilike.*${term}*`,
+      `customer_name.ilike.*${term}*`,
+      `delivery_zone_name.ilike.*${term}*`,
+    ];
+    // telefone é salvo formatado "(21) 99999-0000": casa os dígitos em ordem
+    if (isPhone) parts.push(`customer_phone.ilike.*${digits.split("").join("*")}*`);
+    req = req.or(parts.join(","));
+  }
+  if (q.cursor) {
+    const c = q.cursor;
+    // `lte` redundante: deixa o índice (created_at desc, id desc) cortar
+    // direto na posição do cursor em vez de varrer as linhas mais novas.
+    req = req.lte("created_at", c.createdAt);
+    req = req.or(`created_at.lt."${c.createdAt}",and(created_at.eq."${c.createdAt}",id.lt.${c.id})`);
+  }
+  const { data, error } = await req;
+  if (error) throw new Error(error.message);
+  const rows = (data ?? []) as any[];
+  const page = rows.slice(0, limit);
+  const counts = await itemCounts(s, page.map((r) => r.id));
+  const last = page[page.length - 1];
+  return {
+    orders: page.map((r) => rowToManagedOrder(r, null, counts.get(r.id) ?? 0)),
+    nextCursor: rows.length > limit && last ? { createdAt: last.created_at, id: last.id } : null,
+  };
+}
+
+/** Pedidos EM ANDAMENTO (qualquer data) — sempre visíveis em "Hoje". */
+export async function fetchActiveOrders(max = 100): Promise<ManagedOrder[]> {
+  const r = await fetchOrdersPage({ statuses: ACTIVE_STATUSES, limit: max });
+  return r.orders;
+}
+
+/** Uma linha (para pedido novo vindo do Realtime sem colunas completas). */
+export async function fetchOrderRow(dbId: string): Promise<ManagedOrder | null> {
+  if (!ok()) return null;
+  const s = supabase!;
+  const { data, error } = await s.from("orders").select(ORDER_LIST_COLUMNS).eq("id", dbId).maybeSingle();
+  if (error || !data) return null;
+  const counts = await itemCounts(s, [dbId]);
+  return rowToManagedOrder(data, null, counts.get(dbId) ?? 0);
+}
+
+/** Detalhe completo de UM pedido (aberto no Admin / impressão). */
+export async function fetchOrderDetail(dbId: string): Promise<ManagedOrder | null> {
+  if (!ok()) return null;
+  const s = supabase!;
+  const { data, error } = await s.from("orders").select(ORDER_LIST_COLUMNS).eq("id", dbId).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  const det = await loadDetails(s, [data]);
+  return rowToManagedOrder(data, det.get(dbId) ?? null);
+}
+
+/** Contagem por status no período (RPC da migration 017). null = indisponível. */
+export async function fetchOrderCounts(from?: string, to?: string): Promise<Record<string, number> | null> {
+  if (!ok()) return null;
+  const { data, error } = await supabase!.rpc("admin_order_counts", { p_from: from ?? null, p_to: to ?? null });
+  if (error || !data) return null;
+  return data as Record<string, number>;
+}
+
+/** Pedidos recentes p/ o sino de notificações (consulta mínima). */
+export async function fetchRecentOrdersLite(sinceIso: string, limit = 12): Promise<{ id: string; status: OrderStatus; createdAt: string }[]> {
+  if (!ok()) return [];
+  const { data, error } = await supabase!
+    .from("orders")
+    .select("order_number,status,created_at")
+    .gte("created_at", sinceIso)
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (error) return [];
+  return (data ?? []).map((r: any) => ({ id: r.order_number, status: r.status, createdAt: r.created_at }));
+}
+
+/**
+ * HISTÓRICO COMPLETO com detalhes (Relatórios, Clientes, Dashboard).
+ * Só é chamado quando uma dessas telas está aberta. Lê `orders` em blocos de
+ * 1000 (o PostgREST corta em 1000 linhas por consulta — antes, pedidos além
+ * disso sumiam em silêncio).
+ */
 export async function fetchAdminOrders(): Promise<ManagedOrder[] | null> {
   if (!ok()) return null;
   try {
     const s = supabase!;
-    const { data: orders, error } = await s.from("orders").select("*").order("created_at", { ascending: false });
-    if (error || !orders) return null;
-    const ids = orders.map((o: any) => o.id);
-    // endereço completo: já existe em customer_addresses (via orders.address_id).
-    // O Admin só não estava LENDO — buscamos aqui e usamos address_snapshot como
-    // fallback. Não altera criação de pedido, WhatsApp nem schema.
-    const addrIds = orders.map((o: any) => o.address_id).filter((x: any): x is string => !!x);
-    const [items, hist, addrs] = await Promise.all([
-      selectInSoft(s, "order_items", "order_id", ids),
-      selectInSoft(s, "order_status_history", "order_id", ids),
-      selectInSoft(s, "customer_addresses", "id", addrIds),
-    ]);
-    // adicionais de cada item (inclui o "Combo (...)"), lidos do snapshot salvo
-    // no pedido — mesma fonte que o WhatsApp usou ao criar o pedido.
-    const itemIds = items.map((it: any) => it.id);
-    const itemAddons = await selectInSoft(s, "order_item_addons", "order_item_id", itemIds);
-    if (itemIds.length && itemAddons.length === 0) {
-      // Itens existem mas nenhum adicional voltou: ou não há adicionais, ou a
-      // RLS de order_item_addons está bloqueando o admin (ver migration 016).
-      // eslint-disable-next-line no-console
-      console.info("[AVILEZ][pedidos] nenhum adicional retornado para", itemIds.length, "itens.");
+    const orders: any[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await s
+        .from("orders")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, from + 999);
+      if (error) return null;
+      orders.push(...(data ?? []));
+      if (!data || data.length < 1000) break;
     }
-    const addonsByItem = new Map<string, any[]>();
-    itemAddons.sort(byPosition).forEach((a: any) => {
-      addonsByItem.set(a.order_item_id, [...(addonsByItem.get(a.order_item_id) ?? []), a]);
-    });
-    const addrById = new Map<string, any>();
-    addrs.forEach((a: any) => addrById.set(a.id, a));
-    const itemsByOrder = new Map<string, any[]>();
-    items.sort(byPosition).forEach((it: any) => itemsByOrder.set(it.order_id, [...(itemsByOrder.get(it.order_id) ?? []), it]));
-    const histByOrder = new Map<string, any[]>();
-    hist.forEach((h: any) => histByOrder.set(h.order_id, [...(histByOrder.get(h.order_id) ?? []), h]));
-
-    return orders.map((o: any): ManagedOrder => {
-      const a = o.address_id ? addrById.get(o.address_id) : null;
-      // fallback: address_snapshot é "Rua, Número" (gravado pelo create_order)
-      const snap = String(o.address_snapshot ?? "");
-      const snapNumIdx = snap.lastIndexOf(",");
-      const snapStreet = snapNumIdx >= 0 ? snap.slice(0, snapNumIdx).trim() : snap.trim();
-      const snapNumber = snapNumIdx >= 0 ? snap.slice(snapNumIdx + 1).trim() : "";
-      return {
-      id: o.order_number ?? o.id,
-      createdAt: o.created_at,
-      status: o.status as OrderStatus,
-      customer: {
-        name: o.customer_name ?? "", phone: o.customer_phone ?? "",
-        street: a?.street || snapStreet, number: a?.number || snapNumber,
-        complement: a?.complement ?? "", neighborhood: o.delivery_zone_name ?? "",
-        reference: a?.reference ?? "", cep: a?.cep ?? "",
-      },
-      payment: o.payment_method, changeFor: o.change_for != null ? String(o.change_for) : null,
-      // estrutura única (order-items): base, adicionais c/ quantidade, unidade
-      items: (itemsByOrder.get(o.id) ?? []).map((it: any) => fromRemoteItem(it, addonsByItem.get(it.id) ?? [])),
-      subtotal: Number(o.subtotal) || 0, fee: Number(o.delivery_fee) || 0,
-      discount: Number(o.discount) || 0, coupon: o.coupon_code ?? null, total: Number(o.total) || 0,
-      notes: o.customer_notes || undefined,
-      trackingUrl: "",
-      history: (histByOrder.get(o.id) ?? [])
-        .sort((a2: any, b2: any) => a2.created_at.localeCompare(b2.created_at))
-        .map((h: any) => ({ status: h.new_status as OrderStatus, at: h.created_at })),
-      cancelReason: o.cancellation_reason ?? undefined,
-      publicToken: o.public_token,
-      dbId: o.id,
-      } as ManagedOrder;
-    });
+    const det = await loadDetails(s, orders);
+    return orders.map((o: any) => rowToManagedOrder(o, det.get(o.id) ?? null));
   } catch (e) {
     // eslint-disable-next-line no-console
     console.warn("[AVILEZ][pedidos] erro ao ler pedidos do Supabase (mantendo a lista atual):", e);

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { X, MapPin, Phone, MessageCircle, Pencil, Trash2, Printer } from "lucide-react";
 
 import { cn } from "@/lib/utils";
@@ -8,10 +8,11 @@ import { WHATSAPP_NUMBER, type CustomerData } from "@/services/orders";
 import {
   updateStatus,
   setStatusRemote,
-  updateOrderCustomer,
+  updateOrderCustomerLocal,
   deleteOrderRemoteAction,
   type ManagedOrder,
 } from "@/services/orders-store";
+import { useOrderDetail } from "@/services/orders-feed";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import { ALL_STATUSES, STATUS_META } from "@/services/order-status";
 import { StatusBadge } from "@/components/order/StatusBadge";
@@ -28,7 +29,7 @@ function StatusButtons({ order }: { order: ManagedOrder }) {
     setError(null);
     if (!isSupabaseConfigured) { updateStatus(order.id, status); return; }
     setBusy(true);
-    const r = await setStatusRemote(order.id, status);
+    const r = await setStatusRemote(order, status);
     setBusy(false);
     if (!r.ok) setError(r.error ?? "Não foi possível atualizar o pedido.");
   }
@@ -64,9 +65,18 @@ function StatusButtons({ order }: { order: ManagedOrder }) {
   );
 }
 
-/** Painel lateral com os detalhes completos do pedido. */
+/** Bloco de "carregando" leve (sem animações pesadas p/ celular fraco). */
+function Loading({ text }: { text: string }) {
+  return <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-sm text-muted-foreground">{text}</div>;
+}
+
+/**
+ * Painel lateral com os detalhes completos do pedido.
+ * Recebe a linha da listagem (leve) e busca SOB DEMANDA, só deste pedido:
+ * itens, adicionais com quantidade, observações, endereço completo e histórico.
+ */
 export function OrderDetail({
-  order,
+  order: light,
   onClose,
   startEditing = false,
 }: {
@@ -74,9 +84,16 @@ export function OrderDetail({
   onClose: () => void;
   startEditing?: boolean;
 }) {
+  const { order: loaded, loading, error: loadError } = useOrderDetail(light);
+  const order = loaded ?? light;
   const c = order.customer;
   const [editing, setEditing] = useState(startEditing);
   const [form, setForm] = useState<CustomerData>(c);
+  // quando o detalhe chega (endereço completo), o formulário parte dele
+  useEffect(() => {
+    if (!loading) setForm(order.customer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, order.dbId]);
 
   const created = new Date(order.createdAt).toLocaleString("pt-BR", {
     day: "2-digit",
@@ -94,7 +111,7 @@ export function OrderDetail({
     if (deleting) return;
     setDeleteError(null);
     setDeleting(true);
-    const r = await deleteOrderRemoteAction(order.id);
+    const r = await deleteOrderRemoteAction(order);
     setDeleting(false);
     if (r.ok) {
       setAskDelete(false);
@@ -106,7 +123,7 @@ export function OrderDetail({
   const setF = (k: keyof CustomerData, v: string) => setForm((f) => ({ ...f, [k]: v }));
 
   function saveEdit() {
-    updateOrderCustomer(order.id, form);
+    updateOrderCustomerLocal(order, form);
     setEditing(false);
   }
 
@@ -126,9 +143,10 @@ export function OrderDetail({
             <button
               type="button"
               onClick={() => printOrder(order)}
+              disabled={loading}
               aria-label="Imprimir pedido"
-              title="Imprimir pedido"
-              className="flex size-9 items-center justify-center rounded-full bg-secondary hover:bg-accent"
+              title={loading ? "Carregando itens…" : "Imprimir pedido"}
+              className="flex size-9 items-center justify-center rounded-full bg-secondary hover:bg-accent disabled:opacity-40"
             >
               <Printer className="size-4" />
             </button>
@@ -182,7 +200,9 @@ export function OrderDetail({
               )}
             </div>
 
-            {!editing ? (
+            {editing && loading ? (
+              <Loading text="Carregando dados do cliente…" />
+            ) : !editing ? (
               <>
                 <div className="font-bold">{c.name}</div>
                 <a href={`tel:${c.phone}`} className="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
@@ -242,7 +262,15 @@ export function OrderDetail({
           <div className="mt-6">
             <div className="mb-2 text-[0.72rem] font-bold uppercase tracking-wider text-muted-foreground">Itens</div>
             {/* cada unidade com base, adicionais (qtd × preço), obs e total */}
-            <OrderItemList items={order.items} />
+            {loading ? (
+              <Loading text="Carregando itens e adicionais…" />
+            ) : loadError ? (
+              <p className="rounded-md bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-300">
+                Não foi possível carregar os itens: {loadError}
+              </p>
+            ) : (
+              <OrderItemList items={order.items} />
+            )}
           </div>
 
           {/* observações do pedido */}
@@ -265,12 +293,16 @@ export function OrderDetail({
           </div>
 
           {/* motoboy (vínculo da entrega + envio p/ WhatsApp do motoboy) */}
-          <OrderMotoboy order={order} />
+          {!loading && <OrderMotoboy order={order} />}
 
           {/* timeline */}
           <div className="mt-6">
             <div className="mb-3 text-[0.72rem] font-bold uppercase tracking-wider text-muted-foreground">Linha do tempo</div>
-            <OrderTimeline status={order.status} history={order.history} />
+            {loading ? (
+              <Loading text="Carregando histórico…" />
+            ) : (
+              <OrderTimeline status={order.status} history={order.history.length ? order.history : [{ status: order.status, at: order.createdAt }]} />
+            )}
           </div>
 
           <a href={waHref} target="_blank" rel="noreferrer" className="mt-4 flex h-11 items-center justify-center gap-2 rounded-lg border border-border font-bold hover:bg-secondary">
