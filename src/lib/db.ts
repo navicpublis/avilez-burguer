@@ -403,10 +403,26 @@ const byPosition = (a: any, b: any) =>
  */
 
 /** Colunas que a listagem usa (nada de itens/adicionais/histórico). */
-export const ORDER_LIST_COLUMNS =
+const BASE_LIST_COLUMNS =
   "id,order_number,created_at,status,payment_method,change_for,subtotal,delivery_fee,discount,total," +
   "coupon_code,customer_name,customer_phone,delivery_zone_name,address_snapshot,customer_notes," +
   "cancellation_reason,public_token,address_id";
+/** Colunas da migration 018 (origem/operador). Se o banco ainda não tiver a
+ *  018, a listagem segue funcionando sem elas (ver withChannelFallback). */
+const PDV_LIST_COLUMNS = ",channel,operator_name";
+export let ORDER_LIST_COLUMNS = BASE_LIST_COLUMNS + PDV_LIST_COLUMNS;
+let channelSupported = true;
+/** Executa a consulta; se o banco não tiver a coluna `channel` (antes da
+ *  018), repete sem ela e passa a tratar todos os pedidos como "site". */
+async function withChannelFallback<T extends { error: { message: string } | null }>(run: () => PromiseLike<T>): Promise<T> {
+  const r = await run();
+  if (r.error && channelSupported && /channel|operator_name/.test(r.error.message)) {
+    channelSupported = false;
+    ORDER_LIST_COLUMNS = BASE_LIST_COLUMNS;
+    return run();
+  }
+  return r;
+}
 
 export const ACTIVE_STATUSES: OrderStatus[] = ["recebido", "confirmado", "producao", "entrega"];
 
@@ -414,6 +430,8 @@ export interface OrderDetailData {
   items: ReturnType<typeof fromRemoteItem>[];
   history: { status: OrderStatus; at: string }[];
   address: { street?: string; number?: string; complement?: string; reference?: string; cep?: string } | null;
+  /** pagamentos (vendas do PDV: integral ou dividido, com troco) */
+  payments?: { method: string; amount: number; received: number | null; change: number }[];
 }
 
 /** Linha de `orders` → ManagedOrder (detalhe opcional). Sem detalhe, `items`
@@ -446,6 +464,9 @@ export function rowToManagedOrder(o: any, detail?: OrderDetailData | null, itemC
     cancelReason: o.cancellation_reason ?? undefined,
     publicToken: o.public_token,
     dbId: o.id,
+    channel: (o.channel as "site" | "pdv" | "manual" | undefined) ?? "site",
+    operatorName: o.operator_name ?? undefined,
+    payments: detail?.payments?.length ? detail.payments : undefined,
     itemCount: detail ? detail.items.reduce((s, i) => s + i.qty, 0) : itemCount,
     detailLoaded: !!detail,
   } as ManagedOrder;
@@ -468,7 +489,12 @@ async function loadDetails(s: any, orders: any[]): Promise<Map<string, OrderDeta
     selectInSoft(s, "customer_addresses", "id", addrIds),
   ]);
   // adicionais de cada item (inclui o "Combo (...)"), do snapshot do pedido
-  const itemAddons = await selectInSoft(s, "order_item_addons", "order_item_id", items.map((it: any) => it.id));
+  const pdvIds = orders.filter((o: any) => o.channel === "pdv").map((o: any) => o.id);
+  const [itemAddons, pays] = await Promise.all([
+    selectInSoft(s, "order_item_addons", "order_item_id", items.map((it: any) => it.id)),
+    pdvIds.length ? selectInSoft(s, "order_payments", "order_id", pdvIds) : Promise.resolve([]),
+  ]);
+  const paysByOrder = groupBy(pays.sort(byPosition), "order_id");
   const addonsByItem = groupBy(itemAddons.sort(byPosition), "order_item_id");
   const itemsByOrder = groupBy(items.sort(byPosition), "order_id");
   const histByOrder = groupBy(hist, "order_id");
@@ -481,6 +507,10 @@ async function loadDetails(s: any, orders: any[]): Promise<Map<string, OrderDeta
         .sort((a2: any, b2: any) => String(a2.created_at).localeCompare(String(b2.created_at)))
         .map((h: any) => ({ status: h.new_status as OrderStatus, at: h.created_at })),
       address: o.address_id ? addrById.get(o.address_id) ?? null : null,
+      payments: (paysByOrder.get(o.id) ?? []).map((p: any) => ({
+        method: String(p.method), amount: Number(p.amount) || 0,
+        received: p.received == null ? null : Number(p.received), change: Number(p.change) || 0,
+      })),
     });
   }
   return out;
@@ -508,6 +538,8 @@ export interface OrdersPageQuery {
   statuses?: OrderStatus[];
   /** Busca por nº do pedido, nome, telefone ou bairro. */
   search?: string;
+  /** Origem: site, PDV (balcão) ou todos. */
+  channel?: "site" | "pdv" | null;
   /** Cursor da página anterior (último pedido recebido). */
   cursor?: { createdAt: string; id: string } | null;
   limit?: number;
@@ -533,6 +565,7 @@ export async function fetchOrdersPage(q: OrdersPageQuery): Promise<OrdersPageRes
   if (!ok()) throw new Error("Supabase não configurado.");
   const s = supabase!;
   const limit = Math.min(Math.max(q.limit ?? 20, 1), 100);
+  const build = () => {
   let req = s
     .from("orders")
     .select(ORDER_LIST_COLUMNS)
@@ -564,8 +597,14 @@ export async function fetchOrdersPage(q: OrdersPageQuery): Promise<OrdersPageRes
     req = req.lte("created_at", c.createdAt);
     req = req.or(`created_at.lt."${c.createdAt}",and(created_at.eq."${c.createdAt}",id.lt.${c.id})`);
   }
-  const { data, error } = await req;
+  if (q.channel && channelSupported) req = req.eq("channel", q.channel);
+  return req;
+  };
+  // sem a 018 não existe venda do PDV: filtro "PDV" volta vazio
+  if (q.channel === "pdv" && !channelSupported) return { orders: [], nextCursor: null };
+  const { data, error } = await withChannelFallback(build);
   if (error) throw new Error(error.message);
+  if (q.channel === "pdv" && !channelSupported) return { orders: [], nextCursor: null };
   const rows = (data ?? []) as any[];
   const page = rows.slice(0, limit);
   const counts = await itemCounts(s, page.map((r) => r.id));
@@ -586,7 +625,7 @@ export async function fetchActiveOrders(max = 100): Promise<ManagedOrder[]> {
 export async function fetchOrderRow(dbId: string): Promise<ManagedOrder | null> {
   if (!ok()) return null;
   const s = supabase!;
-  const { data, error } = await s.from("orders").select(ORDER_LIST_COLUMNS).eq("id", dbId).maybeSingle();
+  const { data, error } = await withChannelFallback(() => s.from("orders").select(ORDER_LIST_COLUMNS).eq("id", dbId).maybeSingle());
   if (error || !data) return null;
   const counts = await itemCounts(s, [dbId]);
   return rowToManagedOrder(data, null, counts.get(dbId) ?? 0);
@@ -596,7 +635,7 @@ export async function fetchOrderRow(dbId: string): Promise<ManagedOrder | null> 
 export async function fetchOrderDetail(dbId: string): Promise<ManagedOrder | null> {
   if (!ok()) return null;
   const s = supabase!;
-  const { data, error } = await s.from("orders").select(ORDER_LIST_COLUMNS).eq("id", dbId).maybeSingle();
+  const { data, error } = await withChannelFallback(() => s.from("orders").select(ORDER_LIST_COLUMNS).eq("id", dbId).maybeSingle());
   if (error) throw new Error(error.message);
   if (!data) return null;
   const det = await loadDetails(s, [data]);
@@ -671,6 +710,13 @@ export async function changeStatusRemote(dbId: string, status: OrderStatus): Pro
 
 export async function cancelOrderRemote(dbId: string, reason: string): Promise<void> {
   const sb = requireSupabase();
+  // 018: registra quem cancelou e protege vendas de caixa já fechado.
+  // Sem a 018 no banco, usa o cancelamento antigo (mesmo comportamento de antes).
+  const v2 = await sb.rpc("cancel_order_v2", { p_order_id: dbId, p_reason: reason.trim() || "Sem motivo informado", p_restock: false, p_pin: null });
+  if (!v2.error) return;
+  if (!/cancel_order_v2|function|schema cache/i.test(v2.error.message)) {
+    throw new Error(v2.error.message.includes("CAIXA_DA_VENDA_FECHADO") ? "O caixa desta venda já foi fechado. Reabra o caixa no PDV para cancelar." : v2.error.message);
+  }
   const { error } = await sb.rpc("cancel_order", { p_order_id: dbId, p_reason: reason });
   if (error) throw new Error(error.message || "Falha ao cancelar.");
 }

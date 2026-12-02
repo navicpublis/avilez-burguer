@@ -40,6 +40,12 @@ export interface ManagedOrder extends Omit<Order, "status"> {
   dbId?: string;
   /** Token público (rastreio). */
   publicToken?: string;
+  /** Origem: pedido do site, venda do PDV (balcão) ou lançamento manual. */
+  channel?: "site" | "pdv" | "manual";
+  /** Operador que registrou (vendas do PDV). */
+  operatorName?: string;
+  /** Pagamentos da venda do PDV (pode ser dividido). */
+  payments?: { method: string; amount: number; received: number | null; change: number }[];
   /** Nº de unidades (listagem leve, sem carregar os itens). */
   itemCount?: number;
   /** false = linha da listagem; itens/histórico/endereço completo vêm sob demanda. */
@@ -186,8 +192,8 @@ export function advanceStatus(id: string): void {
  * insuficiente) para a UI mostrar — NUNCA finge sucesso local.
  */
 /** Aceita o pedido (preferível: traz o dbId) ou o número do pedido. */
-type OrderRef = string | Pick<ManagedOrder, "id" | "dbId" | "status">;
-function resolve(ref: OrderRef): Pick<ManagedOrder, "id" | "dbId" | "status"> | null {
+type OrderRef = string | Pick<ManagedOrder, "id" | "dbId" | "status" | "channel">;
+function resolve(ref: OrderRef): Pick<ManagedOrder, "id" | "dbId" | "status" | "channel"> | null {
   return typeof ref === "string" ? getOrder(ref) : ref;
 }
 
@@ -216,7 +222,7 @@ export async function setStatusRemote(ref: OrderRef, status: OrderStatus): Promi
 export async function advanceStatusRemote(ref: OrderRef): Promise<{ ok: boolean; error?: string }> {
   const current = resolve(ref);
   if (!current) return { ok: false, error: "Pedido não encontrado." };
-  const next = nextStatus(current.status);
+  const next = nextStatus(current.status, current.channel);
   if (!next) return { ok: true };
   return setStatusRemote(current, next);
 }

@@ -126,7 +126,7 @@ const OrderCard = memo(function OrderCard({
   const done = order.status === "entregue" || order.status === "cancelado";
   const { min, text } = elapsed(order.createdAt, now);
   const overdue = !done && min >= OVERDUE_MIN;
-  const label = advanceLabel(order.status);
+  const label = advanceLabel(order.status, order.channel);
 
   const [confirming, setConfirming] = useState(false);
   const [reason, setReason] = useState("");
@@ -164,14 +164,22 @@ const OrderCard = memo(function OrderCard({
       {/* topo: id + status */}
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <div className="font-display text-sm font-bold">#{order.id}</div>
-          <div className="truncate text-sm text-muted-foreground">{c.name}</div>
+          <div className="flex items-center gap-1.5 font-display text-sm font-bold">
+            #{order.id}
+            {order.channel === "pdv" && (
+              <span className="rounded-full bg-primary px-1.5 py-0.5 font-sans text-[0.62rem] font-extrabold uppercase tracking-wide text-primary-foreground">Balcão</span>
+            )}
+          </div>
+          <div className="truncate text-sm text-muted-foreground">
+            {c.name}
+            {order.channel === "pdv" && order.operatorName ? ` · op. ${order.operatorName}` : ""}
+          </div>
         </div>
         <StatusBadge status={order.status} />
       </div>
 
-      {/* contato + endereço */}
-      <div className="mt-2 flex flex-col gap-1 text-xs text-muted-foreground">
+      {/* contato + endereço (venda do balcão não tem entrega) */}
+      {order.channel !== "pdv" && <div className="mt-2 flex flex-col gap-1 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1.5">
           <Phone className="size-3.5 shrink-0" /> {c.phone}
         </span>
@@ -184,7 +192,7 @@ const OrderCard = memo(function OrderCard({
             {c.reference ? <span className="block text-muted-foreground">Ref.: {c.reference}</span> : null}
           </span>
         </span>
-      </div>
+      </div>}
 
       {/* meta: horário / itens / pagamento / tempo */}
       <div className="mt-3 grid grid-cols-2 gap-y-1.5 border-t border-border pt-3 text-xs">
@@ -384,6 +392,14 @@ export function OrdersPage() {
         {FEED_PERIODS.map((p) => (
           <button key={p.key} type="button" onClick={() => choosePeriod(p.key)} className={chip(filter.period === p.key)}>
             {p.label}
+          </button>
+        ))}
+      </div>
+      {/* origem: site × PDV (balcão) */}
+      <div className="-mx-4 mb-3 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0">
+        {([["todos", "Todas as origens"], ["site", "Pedidos do site"], ["pdv", "Vendas do PDV"]] as const).map(([k, l]) => (
+          <button key={k} type="button" onClick={() => startTransition(() => setFeedFilter({ channel: k }))} className={chip((filter.channel ?? "todos") === k)}>
+            {l}
           </button>
         ))}
       </div>

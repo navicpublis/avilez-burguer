@@ -18,7 +18,7 @@ import { PricingPage } from "./pages/PricingPage";
 import { MotoboysPage } from "./pages/MotoboysPage";
 import { initStockAutoConsume } from "@/services/stock-store";
 import { isSupabaseConfigured } from "@/lib/supabase";
-import { isActiveAdmin, signOutAdmin, onAuthChange } from "@/lib/auth";
+import { getStaffAccess, signOutAdmin, onAuthChange } from "@/lib/auth";
 
 const REMEMBER_KEY = "avilez_admin_remember";
 
@@ -57,9 +57,14 @@ export function AdminApp() {
     if (!isSupabaseConfigured) return;
     let alive = true;
     const check = () => {
-      isActiveAdmin().then((ok) => {
+      getStaffAccess().then((a) => {
         if (!alive) return;
-        setAuthed(ok);
+        // operador do balcão só usa o PDV (o banco também bloqueia o resto)
+        if (a.authed && !a.isAdmin) {
+          window.location.replace("/admin/pdv");
+          return;
+        }
+        setAuthed(a.authed);
         setChecking(false);
       });
     };

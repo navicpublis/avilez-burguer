@@ -1,14 +1,17 @@
-import { LayoutGrid, Receipt, Beef, Tags, Package, Users, Star, Ticket, BarChart3, Settings, StickyNote, type LucideIcon, Calculator, Bike } from "lucide-react";
+import { LayoutGrid, Receipt, Beef, Tags, Package, Users, Star, Ticket, BarChart3, Settings, StickyNote, type LucideIcon, Calculator, Bike, Store } from "lucide-react";
 
 /** Item de navegação da sidebar. */
 export interface NavItem {
   key: string;
+  /** abre outra tela do painel (ex.: PDV em /admin/pdv) */
+  href?: string;
   label: string;
   icon: LucideIcon;
 }
 
 export const NAV: NavItem[] = [
   { key: "dashboard", label: "Dashboard", icon: LayoutGrid },
+  { key: "pdv", label: "PDV (Balcão)", icon: Store, href: "/admin/pdv" },
   { key: "pedidos", label: "Pedidos", icon: Receipt },
   { key: "produtos", label: "Produtos", icon: Beef },
   { key: "categorias", label: "Categorias", icon: Tags },

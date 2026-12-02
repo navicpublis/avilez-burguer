@@ -53,6 +53,8 @@ export interface FeedFilter {
   customTo?: string;
   status: FeedStatus;
   search: string;
+  /** origem: todos, site ou PDV (balcão) */
+  channel?: "todos" | "site" | "pdv";
 }
 
 export interface FeedState {
@@ -85,7 +87,7 @@ function parseDay(s?: string): Date | null {
 }
 
 /** Intervalo [from, to) em ISO, no fuso do aparelho. Ausente = sem limite. */
-export function feedRange(f: FeedFilter, now = new Date()): { from?: string; to?: string } {
+export function feedRange(f: Pick<FeedFilter, "period" | "customFrom" | "customTo">, now = new Date()): { from?: string; to?: string } {
   const today = startOfDay(now);
   switch (f.period) {
     case "hoje":
@@ -118,8 +120,9 @@ function mergeUnique(...lists: ManagedOrder[][]): ManagedOrder[] {
 }
 
 /** O pedido casa com o filtro atual? (usado no Realtime e no modo local) */
-export function matchesFilter(o: Pick<ManagedOrder, "createdAt" | "status" | "id" | "customer">, f: FeedFilter, pinActive: boolean): boolean {
+export function matchesFilter(o: Pick<ManagedOrder, "createdAt" | "status" | "id" | "customer" | "channel">, f: FeedFilter, pinActive: boolean): boolean {
   if (f.status !== "todos" && o.status !== f.status) return false;
+  if (f.channel && f.channel !== "todos" && (o.channel ?? "site") !== f.channel) return false;
   const q = f.search.trim().toLowerCase();
   if (q) {
     const digits = q.replace(/\D/g, "");
@@ -136,6 +139,8 @@ export function matchesFilter(o: Pick<ManagedOrder, "createdAt" | "status" | "id
   if (to && o.createdAt >= to) return false;
   return true;
 }
+
+const chan = (f: FeedFilter) => (f.channel && f.channel !== "todos" ? f.channel : null);
 
 /** "Hoje" sem busca: em andamento de qualquer dia ficam fixados na tela. */
 const pinsActive = (f: FeedFilter) => f.period === "hoje" && !f.search.trim();
@@ -194,7 +199,7 @@ async function reload(keepVisible = false): Promise<void> {
   try {
     const wantPins = pinsActive(f) && (f.status === "todos" || ACTIVE_STATUSES.includes(f.status));
     const [page, pins] = await Promise.all([
-      fetchOrdersPage({ from, to, statuses, search: f.search, limit: PAGE_SIZE }),
+      fetchOrdersPage({ from, to, statuses, search: f.search, channel: chan(f), limit: PAGE_SIZE }),
       wantPins ? fetchActiveOrders() : Promise.resolve([] as ManagedOrder[]),
     ]);
     if (my !== reqId) return; // filtro mudou no meio do caminho
@@ -202,7 +207,9 @@ async function reload(keepVisible = false): Promise<void> {
     cursor = page.nextCursor;
     set({ orders: mergeUnique(pinned, page.orders), hasMore: !!page.nextCursor, loading: false });
     // contagens: depois da lista (não atrasa o primeiro desenho)
-    const counts = await fetchOrderCounts(from, to);
+    // a contagem por status do servidor não separa por origem: com filtro de
+    // origem os números ficam ocultos (em vez de mostrar números errados)
+    const counts = chan(f) ? null : await fetchOrderCounts(from, to);
     if (my !== reqId) return;
     if (counts && pinsActive(f) && from) {
       pinned.filter((o) => o.createdAt < from).forEach((o) => (counts[o.status] = (counts[o.status] ?? 0) + 1));
@@ -232,6 +239,7 @@ export async function loadMoreOrders(): Promise<void> {
       to,
       statuses: f.status === "todos" ? undefined : [f.status],
       search: f.search,
+      channel: chan(f),
       cursor,
       limit: PAGE_SIZE,
     });

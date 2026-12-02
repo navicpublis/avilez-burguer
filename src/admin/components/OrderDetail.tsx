@@ -284,16 +284,28 @@ export function OrderDetail({
           {/* pagamento / totais */}
           <div className="mt-4 flex flex-col gap-1.5 text-sm">
             <div className="flex justify-between text-muted-foreground"><span>Subtotal</span><span>{formatCurrency(order.subtotal)}</span></div>
-            <div className="flex justify-between text-muted-foreground"><span>Taxa de entrega</span><span>{order.fee > 0 ? formatCurrency(order.fee) : "Grátis"}</span></div>
+            {order.channel !== "pdv" && <div className="flex justify-between text-muted-foreground"><span>Taxa de entrega</span><span>{order.fee > 0 ? formatCurrency(order.fee) : "Grátis"}</span></div>}
             {order.discount > 0 && <div className="flex justify-between text-emerald-400"><span>Desconto{order.coupon ? ` (${order.coupon})` : ""}</span><span>− {formatCurrency(order.discount)}</span></div>}
             <div className="mt-1 flex justify-between border-t border-border pt-2 font-display text-lg font-extrabold"><span>Total</span><span>{formatCurrency(order.total)}</span></div>
             <div className="mt-1 text-muted-foreground">
-              Pagamento: <span className="text-foreground">{order.payment}{order.payment === "Dinheiro" && order.changeFor ? ` (troco p/ ${order.changeFor})` : ""}</span>
+              Pagamento:{" "}
+              {order.payments?.length ? (
+                <span className="text-foreground">
+                  {order.payments.map((p) => `${p.method} ${formatCurrency(p.amount)}${p.received ? ` (recebido ${formatCurrency(p.received)}, troco ${formatCurrency(p.change)})` : ""}`).join(" + ")}
+                </span>
+              ) : (
+                <span className="text-foreground">{order.payment}{order.payment === "Dinheiro" && order.changeFor ? ` (troco p/ ${order.changeFor})` : ""}</span>
+              )}
             </div>
           </div>
 
           {/* motoboy (vínculo da entrega + envio p/ WhatsApp do motoboy) */}
-          {!loading && <OrderMotoboy order={order} />}
+          {!loading && order.channel !== "pdv" && <OrderMotoboy order={order} />}
+          {order.channel === "pdv" && (
+            <p className="rounded-lg bg-secondary px-3 py-2 text-sm text-muted-foreground">
+              Venda no balcão (PDV){order.operatorName ? ` · operador ${order.operatorName}` : ""}
+            </p>
+          )}
 
           {/* timeline */}
           <div className="mt-6">

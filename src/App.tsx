@@ -3,7 +3,12 @@ import { Home, OrderTrackingPage, NotFound } from "@/pages";
 import { ShopProvider } from "@/store/shop-context";
 import { CategoriesSheet, ProductSheet, CartSheet, CartBar } from "@/components/shop";
 import { CheckoutSheet } from "@/components/checkout/CheckoutSheet";
-import { AdminApp } from "@/admin/AdminApp";
+import { lazy, Suspense } from "react";
+
+// Admin e PDV em pacotes separados: o cliente do site não baixa o painel e
+// o balcão baixa só o que usa
+const PdvApp = lazy(() => import("@/pdv/PdvApp"));
+const AdminApp = lazy(() => import("@/admin/AdminApp").then((m) => ({ default: m.AdminApp })));
 import { ResetPasswordPage } from "@/admin/ResetPasswordPage";
 import { useStoreStatusSync } from "@/hooks";
 
@@ -45,9 +50,22 @@ export default function App() {
     return <ResetPasswordPage />;
   }
 
+  // PDV do balcão — /admin/pdv (mesmo login do Admin; tela própria)
+  if (path === "/admin/pdv" || path.startsWith("/admin/pdv/")) {
+    return (
+      <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-background text-muted-foreground">Carregando PDV…</div>}>
+        <PdvApp />
+      </Suspense>
+    );
+  }
+
   // Painel administrativo — área independente do site público.
   if (path.startsWith("/admin")) {
-    return <AdminApp />;
+    return (
+      <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-background text-muted-foreground">Carregando…</div>}>
+        <AdminApp />
+      </Suspense>
+    );
   }
 
   const match = path.match(/^\/pedido\/([^/]+)/);

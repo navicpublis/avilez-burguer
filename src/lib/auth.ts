@@ -45,6 +45,31 @@ export async function isActiveAdmin(): Promise<boolean> {
   return Boolean(profile?.active);
 }
 
+/** Papel de quem só usa o PDV (balcão). Qualquer outro papel = administrador. */
+export const OPERATOR_ROLE = "Operador";
+
+export interface StaffAccess {
+  authed: boolean;
+  /** administrador (Admin completo) — false para operador do PDV */
+  isAdmin: boolean;
+  name: string;
+  profile: AdminProfile | null;
+}
+
+/** Quem está logado e o que pode usar (Admin completo ou só o PDV). */
+export async function getStaffAccess(): Promise<StaffAccess> {
+  const session = await getCurrentSession();
+  if (!session) return { authed: false, isAdmin: false, name: "", profile: null };
+  const profile = await fetchAdminProfile();
+  if (!profile?.active) return { authed: false, isAdmin: false, name: "", profile: null };
+  return {
+    authed: true,
+    isAdmin: (profile.role || "Administrador") !== OPERATOR_ROLE,
+    name: profile.display_name || "Equipe",
+    profile,
+  };
+}
+
 /** Login por e-mail/senha (Supabase Auth). */
 export async function signIn(email: string, password: string): Promise<{ ok: boolean; error?: string }> {
   if (!isSupabaseConfigured || !supabase) return { ok: false, error: "supabase-off" };

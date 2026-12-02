@@ -46,14 +46,17 @@ export const ALL_STATUSES: OrderStatus[] = ["recebido", "confirmado", "producao"
  * Próximo status no fluxo operacional (avanço de 1 clique).
  * entregue e cancelado não avançam (retornam null).
  */
-export function nextStatus(status: OrderStatus): OrderStatus | null {
+export function nextStatus(status: OrderStatus, channel?: string): OrderStatus | null {
   const i = STATUS_FLOW.indexOf(status);
   if (i < 0 || i >= STATUS_FLOW.length - 1) return null;
-  return STATUS_FLOW[i + 1];
+  const next = STATUS_FLOW[i + 1];
+  // venda do PDV (balcão) não sai para entrega: produção → entregue
+  return channel === "pdv" && next === "entrega" ? "entregue" : next;
 }
 
 /** Rótulo do botão principal de avanço, conforme o status atual. */
-export function advanceLabel(status: OrderStatus): string | null {
+export function advanceLabel(status: OrderStatus, channel?: string): string | null {
+  if (channel === "pdv" && status === "producao") return "Entregar ao cliente";
   switch (status) {
     case "recebido":
       return "Confirmar Pedido";

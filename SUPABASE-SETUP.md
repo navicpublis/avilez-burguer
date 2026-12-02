@@ -1,4 +1,4 @@
-# Guia de Configuração — Avilez Burguer + Supabase + Vercel
+_# Guia de Configuração — Avilez Burguer + Supabase + Vercel
 
 Este guia é passo a passo e para iniciante. Faça na ordem. Ao terminar, o site
 e o painel estarão usando o Supabase como banco de dados oficial, com pedidos em
@@ -178,3 +178,4 @@ celular e confirme que aparece no painel aberto em outro aparelho, em tempo real
 
 Se algo não funcionar, quase sempre é: variável de ambiente faltando/errada, uma
 migration não rodada, ou o `admin_profiles` sem o registro com `active = true`.
+_
