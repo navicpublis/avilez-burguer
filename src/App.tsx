@@ -1,5 +1,6 @@
 import { AppLayout } from "@/components/layout";
-import { Home, OrderTrackingPage, NotFound } from "@/pages";
+import { Home, OrderTrackingPage, NotFound, ClubPage } from "@/pages";
+import { captureRefFromUrl } from "@/services/club";
 import { ShopProvider } from "@/store/shop-context";
 import { CategoriesSheet, ProductSheet, CartSheet, CartBar } from "@/components/shop";
 import { CheckoutSheet } from "@/components/checkout/CheckoutSheet";
@@ -44,6 +45,7 @@ function PublicSite() {
  */
 export default function App() {
   const path = window.location.pathname;
+  captureRefFromUrl(); // ?ref=AVZ1234 (Indique e Ganhe): guarda o código e limpa a URL
 
   // Redefinição de senha (link do e-mail) — rota pública, antes do gate do /admin.
   if (path === "/admin/reset-password") {
@@ -65,6 +67,19 @@ export default function App() {
       <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-background text-muted-foreground">Carregando…</div>}>
         <AdminApp />
       </Suspense>
+    );
+  }
+
+  // Clube Avilez (cartão fidelidade + indique e ganhe) — com carrinho/checkout
+  if (path === "/clube" || path === "/clube/") {
+    return (
+      <ShopProvider>
+        <ClubPage />
+        <ProductSheet />
+        <CartSheet />
+        <CartBar />
+        <CheckoutSheet />
+      </ShopProvider>
     );
   }
 

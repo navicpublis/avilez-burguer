@@ -44,6 +44,8 @@ export interface Order {
   fee: number;
   discount: number;
   coupon: string | null;
+  /** Rótulo do desconto quando não é cupom (ex.: "Clube Avilez — Doritos Burger grátis"). */
+  discountLabel?: string;
   total: number;
   /** Observações gerais do pedido (opcional). Salvo no pedido. */
   notes?: string;
@@ -178,7 +180,7 @@ export function buildWhatsAppMessage(order: Order): string {
     `Entrega: ${order.fee > 0 ? formatCurrency(order.fee) : "Grátis"}`,
   );
   if (order.discount > 0) {
-    parts.push(`Desconto: -${formatCurrency(order.discount)}`);
+    parts.push(`Desconto${order.discountLabel ? ` (${order.discountLabel})` : ""}: -${formatCurrency(order.discount)}`);
   }
   parts.push(
     "",
@@ -221,6 +223,9 @@ export interface RemoteOrderPayload {
   coupon_code: string | null;
   customer_notes: string;
   items: RemoteOrderItem[];
+  /** Clube Avilez (opcionais): código de quem indicou e recompensa usada. */
+  referral_code?: string | null;
+  club_reward?: { reward_id: string; product_id: string | null; token: string } | null;
 }
 
 /**

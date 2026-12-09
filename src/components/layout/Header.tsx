@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import { Container } from "@/components/ui";
 import { Logo } from "@/components/layout/Logo";
 import { MobileMenu } from "@/components/layout/MobileMenu";
+import { ClubStrip } from "@/components/club/ClubStrip";
 import { useScrolled } from "@/hooks";
 import { siteConfig } from "@/services/site-config";
 import { useShop } from "@/store/shop-context";
@@ -56,6 +57,8 @@ export function Header({ topTheme = "dark" }: HeaderProps) {
           : "border-b border-transparent bg-transparent"
       )}
     >
+      {/* Clube Avilez — faixa fina; recolhe ao rolar */}
+      <ClubStrip hidden={scrolled} />
       <Container>
         <div className="flex h-16 items-center justify-between gap-4 md:h-20">
           {/* Esquerda: logo */}

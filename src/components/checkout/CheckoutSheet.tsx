@@ -29,6 +29,10 @@ import {
 import { clientUsesBackend, emergencyMode } from "@/lib/supabase";
 import { useShop } from "@/store/shop-context";
 import { useNeighborhoods, useSettings } from "@/hooks";
+import { ClubCheckout, ClubPlacedNote, type ClubUse } from "@/components/club/ClubCheckout";
+import { invalidateClubPortal, useClubInfo } from "@/hooks/use-club";
+import { clearStoredRef, clubErrorMessage, getClubToken, getStoredRef, setClubToken, setPendingReward } from "@/services/club";
+import { enterClub } from "@/services/club-db";
 
 const EMPTY: CustomerData = {
   name: "",
@@ -85,7 +89,11 @@ export function CheckoutSheet() {
   const [couponNotice, setCouponNotice] = useState<{ ok: boolean; msg: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [placed, setPlaced] = useState<Order | null>(null);
+  const [placedCode, setPlacedCode] = useState<string | null>(null); // link de indicação após o pedido
+  const { info: clubInfo } = useClubInfo();
   const [orderError, setOrderError] = useState<string | null>(null);
+  // Clube Avilez: recompensa usada neste pedido (prévia; o servidor confirma)
+  const [clubUse, setClubUse] = useState<ClubUse | null>(null);
 
   // ao abrir: passo 1, recarrega dados salvos e tenta casar o bairro salvo
   useEffect(() => {
@@ -103,6 +111,7 @@ export function CheckoutSheet() {
     setSubmitting(false);
     setCouponCode(coupon ?? "");
     setCouponNotice(null);
+    setClubUse(null);
     if (customer?.neighborhood) {
       const match = neighborhoods.find(
         (n) => n.name.toLowerCase() === customer.neighborhood.toLowerCase()
@@ -165,6 +174,15 @@ export function CheckoutSheet() {
     window.setTimeout(() => setCouponNotice(null), 3000);
   }
 
+  // Recompensa do Clube não acumula com cupom: com ela, vale só o desconto do Clube.
+  const shownDiscount = clubUse ? clubUse.discount : discount;
+  const shownTotal = clubUse ? Math.max(0, subtotal + fee - clubUse.discount) : total;
+
+  function onClubChange(v: ClubUse | null) {
+    if (v && coupon) { applyCoupon(""); setCouponCode(""); setCouponNotice(null); }
+    setClubUse(v);
+  }
+
   const canConfirm = feeReady && cart.length > 0 && !submitting && storeOpen;
 
   async function confirm() {
@@ -187,7 +205,8 @@ export function CheckoutSheet() {
     let orderId = localId;
     let tracking = trackingUrl(localId);
     let finalItems: OrderItem[] = orderItems;
-    let finalTotals = { subtotal, fee, discount, total };
+    let finalTotals = { subtotal, fee, discount: shownDiscount, total: shownTotal };
+    const clubToken = getClubToken();
 
     try {
       // Com backend ativo: o pedido é SALVO NO BANCO antes de abrir o WhatsApp.
@@ -205,9 +224,14 @@ export function CheckoutSheet() {
           delivery_zone_id: neighborhoodId ?? "",
           payment_method: payment,
           change_for: payment === "Dinheiro" && changeFor ? changeFor.replace(",", ".") : null,
-          coupon_code: coupon,
+          coupon_code: clubUse ? null : coupon,
           customer_notes: notes.trim(),
           items: toRemoteItems(orderItems),
+          // Clube Avilez (opcionais; o banco valida tudo)
+          referral_code: getStoredRef(),
+          club_reward: clubUse && clubToken
+            ? { reward_id: clubUse.rewardId, product_id: clubUse.productId, token: clubToken }
+            : null,
         };
         const res = await placeRemoteOrder(payload); // lança erro se falhar
         orderId = res.orderNumber;
@@ -234,7 +258,8 @@ export function CheckoutSheet() {
         subtotal: finalTotals.subtotal,
         fee: finalTotals.fee,
         discount: finalTotals.discount,
-        coupon: finalTotals.discount > 0 ? coupon : null,
+        coupon: finalTotals.discount > 0 && !clubUse ? coupon : null,
+        discountLabel: clubUse && finalTotals.discount > 0 ? `Clube Avilez — ${clubUse.label}` : undefined,
         total: finalTotals.total,
         notes: notes.trim() || undefined,
         trackingUrl: tracking,
@@ -245,6 +270,19 @@ export function CheckoutSheet() {
       // Monta a URL do WhatsApp SEMPRE nova (a partir deste pedido).
       const wa = whatsappUrl(order);
       clear(); // limpa o carrinho SÓ após o pedido ter sido criado com sucesso
+      if (clientUsesBackend) {
+        // código de indicação vale só no 1º pedido; recompensa usada sai da fila
+        clearStoredRef();
+        if (clubUse) setPendingReward(null);
+        invalidateClubPortal();
+        // entra no Clube com o mesmo nome/WhatsApp do pedido → link de indicação na tela de sucesso
+        setPlacedCode(null);
+        if (clubInfo) {
+          enterClub(form.name, form.phone)
+            .then((r) => { if (r.ok) { setClubToken(r.token); setPlacedCode(r.code || null); invalidateClubPortal(); } })
+            .catch(() => { /* silencioso: o pedido já foi feito */ });
+        }
+      }
       setPlaced(order);
       setStep(5);
 
@@ -255,12 +293,15 @@ export function CheckoutSheet() {
       } else {
         window.location.href = wa;
       }
-    } catch {
+    } catch (e) {
       // Falhou salvar no Supabase: NÃO abrir WhatsApp, avisar pela UI existente.
       if (waWindow && !waWindow.closed) {
         try { waWindow.close(); } catch { /* ignore */ }
       }
-      setOrderError("Não foi possível registrar seu pedido agora. Verifique sua conexão e tente novamente.");
+      const msg = e instanceof Error ? e.message : String(e ?? "");
+      setOrderError(/CLUBE_/.test(msg)
+        ? clubErrorMessage(msg)
+        : "Não foi possível registrar seu pedido agora. Verifique sua conexão e tente novamente.");
     } finally {
       setSubmitting(false);
     }
@@ -462,13 +503,14 @@ export function CheckoutSheet() {
                 <input
                   value={couponCode}
                   onChange={(e) => setCouponCode(e.target.value)}
-                  placeholder="Cupom de desconto"
+                  disabled={!!clubUse}
+                  placeholder={clubUse ? "Recompensa do Clube aplicada" : "Cupom de desconto"}
                   className={cn(inputCls(), "uppercase placeholder:normal-case")}
                 />
                 <button
                   type="button"
                   onClick={handleCoupon}
-                  disabled={!couponCode.trim()}
+                  disabled={!couponCode.trim() || !!clubUse}
                   className="h-12 shrink-0 rounded-md border border-border bg-secondary px-4 text-[0.85rem] font-bold text-foreground transition-colors hover:bg-accent active:scale-[0.98] disabled:opacity-50"
                 >
                   Aplicar
@@ -482,15 +524,23 @@ export function CheckoutSheet() {
                 </>
               )}
 
+              {!emergencyMode && (
+                <ClubCheckout subtotal={subtotal} value={clubUse} onChange={onClubChange} />
+              )}
+
               <div className="mt-2 flex flex-col gap-2">
                 <Row label="Subtotal" value={formatCurrency(subtotal)} muted />
                 <Row label="Taxa de entrega" value={feeLabel} muted />
-                {discount > 0 && (
-                  <Row label={`Desconto (${coupon})`} value={`− ${formatCurrency(discount)}`} className="text-emerald-400" />
+                {shownDiscount > 0 && (
+                  <Row
+                    label={clubUse ? `Clube Avilez (${clubUse.label})` : `Desconto (${coupon})`}
+                    value={`− ${formatCurrency(shownDiscount)}`}
+                    className="text-emerald-400"
+                  />
                 )}
                 <div className="mt-1 flex items-center justify-between border-t border-border pt-2 font-display text-xl font-extrabold">
                   <span>Total</span>
-                  <span>{formatCurrency(total)}</span>
+                  <span>{formatCurrency(shownTotal)}</span>
                 </div>
               </div>
 
@@ -528,6 +578,7 @@ export function CheckoutSheet() {
                   </>
                 )}
               </div>
+              {!emergencyMode && <ClubPlacedNote productsValue={placed.subtotal - placed.discount} code={placedCode} />}
             </div>
           )}
         </SheetBody>
@@ -570,7 +621,7 @@ export function CheckoutSheet() {
                   <Loader2 className="size-5 animate-spin" /> Enviando...
                 </>
               ) : (
-                <>Confirmar Pedido · {formatCurrency(total)}</>
+                <>Confirmar Pedido · {formatCurrency(shownTotal)}</>
               )}
             </button>
           )}

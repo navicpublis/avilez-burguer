@@ -2,6 +2,8 @@ import { Container } from "@/components/ui";
 import burgerPhoto from "@/assets/burger.webp";
 import { useSettings, useMenuSections } from "@/hooks";
 import { cn } from "@/lib/utils";
+import { useClubInfo } from "@/hooks/use-club";
+import { BurgerGlyph } from "@/components/club/ClubStamps";
 
 /**
  * Hero — primeira tela do site (campo amarelo #FDBE0A + tudo em preto).
@@ -11,6 +13,7 @@ import { cn } from "@/lib/utils";
 export function Hero() {
   const { landing, storeOpen } = useSettings();
   const sections = useMenuSections();
+  const { info: club } = useClubInfo();
   const goToMenu = () => {
     // primeira categoria visível (dinâmica); fallback para "inicio" se não houver
     const firstId = sections[0]?.category.id;
@@ -25,7 +28,7 @@ export function Hero() {
       aria-labelledby="hero-title"
       className={cn(
         "relative flex min-h-dvh flex-col overflow-hidden bg-[#fdbe0a] text-brand-ink",
-        storeOpen ? "pt-16 md:pt-20" : "pt-6"
+        storeOpen ? (club ? "pt-24 md:pt-28" : "pt-16 md:pt-20") : "pt-6"
       )}
     >
       <Container className="flex min-h-0 flex-1 flex-col lg:grid lg:grid-cols-2 lg:items-center lg:gap-8">
@@ -39,14 +42,22 @@ export function Hero() {
             {landing.heroTitle}
           </h1>
 
-          <div className="mt-8">
+          <div className={cn("mt-8", club && "grid grid-cols-2 gap-2.5 sm:flex sm:flex-wrap")}>
             <button
               type="button"
               onClick={goToMenu}
-              className="inline-flex h-14 items-center justify-center gap-2 rounded-lg bg-brand-ink px-9 text-[0.95rem] font-bold uppercase tracking-wide text-[#fdbe0a] transition-colors duration-hover ease-brand hover:bg-black active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink focus-visible:ring-offset-2 focus-visible:ring-offset-[#fdbe0a]"
+              className={cn("inline-flex h-14 items-center justify-center gap-2 rounded-lg bg-brand-ink text-[0.95rem] font-bold uppercase tracking-wide text-[#fdbe0a] transition-colors duration-hover ease-brand hover:bg-black active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-ink focus-visible:ring-offset-2 focus-visible:ring-offset-[#fdbe0a]", club ? "px-4 sm:px-9" : "px-9")}
             >
               Ver Cardápio
             </button>
+            {club && (
+              <a
+                href="/clube"
+                className="inline-flex h-14 items-center justify-center gap-2 rounded-lg border-2 border-brand-ink px-3 text-[0.85rem] font-bold uppercase tracking-wide text-brand-ink sm:text-[0.95rem] transition-colors duration-hover ease-brand hover:bg-brand-ink hover:text-[#fdbe0a] active:scale-[0.98] sm:px-7"
+              >
+                <BurgerGlyph className="size-5 shrink-0" /> <span className="leading-tight">Minha Fidelidade</span>
+              </a>
+            )}
           </div>
         </div>
 

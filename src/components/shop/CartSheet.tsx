@@ -17,6 +17,7 @@ import { buildOrderItems, isPerUnitProduct, type CartItem } from "@/services/car
 import { normalizeItem, type OrderItem } from "@/services/order-items";
 import { useShop } from "@/store/shop-context";
 import { QtyStepper } from "./QtyStepper";
+import { ClubCartPromo } from "@/components/club/ClubCartPromo";
 
 /**
  * CartSheet — bottom sheet do carrinho.
@@ -209,6 +210,11 @@ export function CartSheet() {
                   <span>Total</span>
                   <span>{formatCurrency(total)}</span>
                 </div>
+              </div>
+
+              {/* Clube Avilez — chamada discreta (só com o programa ativo) */}
+              <div className="mt-4">
+                <ClubCartPromo />
               </div>
             </>
           )}

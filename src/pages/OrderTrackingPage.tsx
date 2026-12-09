@@ -11,6 +11,7 @@ import { OrderReceivedConfirm } from "@/components/order/OrderReceivedConfirm";
 import { STATUS_META } from "@/services/order-status";
 import { StatusBadge } from "@/components/order/StatusBadge";
 import { OrderTimeline } from "@/components/order/OrderTimeline";
+import { ClubOrderCard } from "@/components/club/ClubOrderCard";
 
 /**
  * OrderTrackingPage — página PÚBLICA do cliente (/pedido/:id).
@@ -92,6 +93,9 @@ export function OrderTrackingPage({ id }: { id: string }) {
                 </a>
               </>
             )}
+
+            {/* Clube Avilez: situação do selo; pedido concluído libera o "Meu Clube" */}
+            <ClubOrderCard publicToken={id} status={order.status} />
 
             {/* whatsapp + agradecimento */}
             <a href={waHref} target="_blank" rel="noreferrer" className="mt-4 flex h-[3.25rem] items-center justify-center gap-2 rounded-2xl bg-primary font-bold text-primary-foreground transition-colors hover:bg-brand-yellow-soft">
